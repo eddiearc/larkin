@@ -487,8 +487,14 @@ export function createHostShell({
       return { command: managed.command.command, argsPrefix: managed.command.argsPrefix, env: managed.env };
     },
   });
-  const larkApi = (agent: ConfiguredAgent, method: string, apiPath: string, data: unknown): Promise<Record<string, unknown> | null> =>
-    new Promise((resolve) => processingEyes.larkApi(agent, method, apiPath, data, (_error, result) => resolve(result)));
+  const larkApi = (
+    agent: ConfiguredAgent,
+    method: string,
+    apiPath: string,
+    data: unknown,
+    params?: Record<string, string | number | boolean | null | undefined> | null,
+  ): Promise<Record<string, unknown> | null> =>
+    new Promise((resolve) => processingEyes.larkApi(agent, method, apiPath, data, params ?? null, (_error, result) => resolve(result)));
   const fetchMemberPayload = (agent: ConfiguredAgent, args: string[]): Promise<unknown> => new Promise((resolve) => {
     const managed = managedCliForAgent(agent);
     execFileImpl(managed.command.command, [...managed.command.argsPrefix, "im", ...args, "--json"], {
@@ -517,7 +523,7 @@ export function createHostShell({
   const signatureFailTtl = 10 * 60 * 1000;
   const signatureNotFoundTtl = 7 * 24 * 60 * 60 * 1000;
   const fetchSenderSignature = async (agent: ConfiguredAgent, openId: string) => {
-    const response = await larkApi(agent, "GET", `/open-apis/contact/v3/users/${openId}?user_id_type=open_id`, null);
+    const response = await larkApi(agent, "GET", `/open-apis/contact/v3/users/${openId}`, null, { user_id_type: "open_id" });
     const data = response && isRecord(response.data) ? response.data : null;
     const user = data && isRecord(data.user) ? data.user : null;
     if (!user) return { desc: null, name: null, ok: false, ttl: response ? signatureNotFoundTtl : signatureFailTtl };

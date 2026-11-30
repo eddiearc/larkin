@@ -11,6 +11,7 @@ interface EyeState {
   gen: number;
 }
 interface ApiResult { ok?: boolean; data?: { reaction_id?: string }; error?: unknown; [key: string]: unknown }
+export type LarkApiParams = Record<string, string | number | boolean | null | undefined>;
 type ApiCallback = (error: Error | null, result: ApiResult | null) => void;
 type ExecFile = typeof nodeExecFile;
 
@@ -66,8 +67,33 @@ export class ProcessingEyeOrchestrator {
     this.clearTimer = options.clearTimer ?? clearTimeout;
   }
 
-  larkApi(agent: EyeAgent, method: string, apiPath: string, data: unknown, callback?: ApiCallback): void {
-    const args = ["api", method, apiPath];
+  larkApi(agent: EyeAgent, method: string, apiPath: string, data: unknown, callback?: ApiCallback): void;
+  larkApi(agent: EyeAgent, method: string, apiPath: string, data: unknown, params: LarkApiParams | null | undefined, callback?: ApiCallback): void;
+  larkApi(
+    agent: EyeAgent,
+    method: string,
+    apiPath: string,
+    data: unknown,
+    paramsOrCallback?: LarkApiParams | null | ApiCallback,
+    maybeCallback?: ApiCallback,
+  ): void {
+    const callback = typeof paramsOrCallback === "function" ? paramsOrCallback : maybeCallback;
+    const explicitParams = typeof paramsOrCallback === "function" ? null : (paramsOrCallback ?? null);
+    let cleanPath = apiPath;
+    const mergedParams: Record<string, string> = {};
+    if (apiPath.includes("?")) {
+      const parsed = new URL(apiPath, "http://larkin.local");
+      cleanPath = parsed.pathname;
+      for (const [key, value] of parsed.searchParams.entries()) mergedParams[key] = value;
+    }
+    if (explicitParams) {
+      for (const [key, value] of Object.entries(explicitParams)) {
+        if (value === undefined || value === null) continue;
+        mergedParams[key] = String(value);
+      }
+    }
+    const args = ["api", method, cleanPath];
+    if (Object.keys(mergedParams).length > 0) args.push("--params", JSON.stringify(mergedParams));
     if (data) args.push("--data", JSON.stringify(data));
     const selected = this.options.cliForAgent?.(agent) ?? (() => {
       const managed = managedOfficialLarkCli(agent, this.options.envForAgent?.(agent) ?? process.env);
@@ -84,9 +110,9 @@ export class ProcessingEyeOrchestrator {
         const code = (error as { code?: number | string }).code;
         const head = String(stderr || "").trim().slice(0, 160) || String(stdout || "").trim().slice(0, 120);
         const detail = (killed ? "超时(10s)被杀" : `exit=${code ?? "?"}`) + (head ? ` | ${head}` : "");
-        const endpoint = apiPath.split("/").slice(-2).join("/");
+        const endpoint = cleanPath.split("/").slice(-2).join("/");
         this.log(`larkApi ${method} ${endpoint} 失败 agent=${agent.name}: ${detail}`);
-        const processingReaction = /\/reactions(?:\/[^/]+)?$/.test(apiPath);
+        const processingReaction = /\/reactions(?:\/[^/]+)?$/.test(cleanPath);
         if (!processingReaction) this.recordError(agent, `larkApi ${method} ${endpoint}: ${detail}`);
       }
       callback?.(error, result);

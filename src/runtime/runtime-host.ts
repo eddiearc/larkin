@@ -107,6 +107,7 @@ interface ManagedAgent {
   records: Map<string, DeliveryRecord>; byMessage: Map<string, string>; generation: number;
   poller: NodeJS.Timeout | null; retryTimer: NodeJS.Timeout | null; deliveryRetryTimer: NodeJS.Timeout | null; recreateAttempts: number;
   stabilityTimer: NodeJS.Timeout | null; recreateReason: string | null;
+  watchdogTimer: NodeJS.Timeout | null; activeToolIds: Set<string>; anonToolSeq: number;
   stopped: boolean; disabledReason: string | null; configurationRecovery: Promise<void> | null;
   stateStore?: DeliveryStateStore;
   compactionBreaker?: PiCompactionBreaker;
@@ -185,6 +186,18 @@ export interface StagedRuntimeCandidate {
 }
 
 const MAX_DELIVERIES = 2048;
+const DEFAULT_SESSION_INIT_TIMEOUT_MS = 60_000;
+const DEFAULT_TURN_IDLE_TIMEOUT_MS = 180_000;
+const DEFAULT_TOOL_IDLE_TIMEOUT_MS = 900_000;
+
+function parsePositiveTimeoutMs(explicit: number | undefined, envValue: string | undefined, fallback: number): number {
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return Math.floor(explicit);
+  if (typeof envValue === "string" && envValue.trim()) {
+    const parsed = Number(envValue.trim());
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  return fallback;
+}
 const now = (): string => new Date().toISOString();
 const isActiveDelivery = (status: DeliveryStatus): boolean => ["pending", "submitting", "accepted"].includes(status);
 
@@ -429,6 +442,8 @@ export function createRuntimeHost(options: {
   turnEndRetryPolicy?: { baseDelayMs?: number; maxDelayMs?: number; maxAttempts?: number };
   /** Isolated scheduler so persisted turn-end retry deadlines can be tested deterministically. */
   turnEndRetryScheduler?: { now(): number; setTimeout: typeof setTimeout; clearTimeout: typeof clearTimeout };
+  /** Two-state inactivity watchdog covering all runtimes (init stall, model silence, and tool silence). */
+  watchdogPolicy?: { initTimeoutMs?: number; turnIdleTimeoutMs?: number; toolIdleTimeoutMs?: number };
   compactTimeoutMs?: number;
   telemetry?: TelemetryRuntime;
 }): RuntimeHost {
@@ -438,6 +453,11 @@ export function createRuntimeHost(options: {
   const telemetry = options.telemetry;
   const compactTimeoutMs = options.compactTimeoutMs ?? 120_000;
   if (!Number.isFinite(compactTimeoutMs) || compactTimeoutMs <= 0) throw new Error("compactTimeoutMs must be positive");
+  const watchdogPolicy = {
+    initTimeoutMs: parsePositiveTimeoutMs(options.watchdogPolicy?.initTimeoutMs, process.env.LARKIN_SESSION_INIT_TIMEOUT_MS, DEFAULT_SESSION_INIT_TIMEOUT_MS),
+    turnIdleTimeoutMs: parsePositiveTimeoutMs(options.watchdogPolicy?.turnIdleTimeoutMs, process.env.LARKIN_TURN_IDLE_TIMEOUT_MS, DEFAULT_TURN_IDLE_TIMEOUT_MS),
+    toolIdleTimeoutMs: parsePositiveTimeoutMs(options.watchdogPolicy?.toolIdleTimeoutMs, process.env.LARKIN_TURN_TOOL_IDLE_TIMEOUT_MS, DEFAULT_TOOL_IDLE_TIMEOUT_MS),
+  };
   const retryPolicy = {
     baseDelayMs: options.retryPolicy?.baseDelayMs ?? 250,
     maxDelayMs: options.retryPolicy?.maxDelayMs ?? 10_000,
@@ -498,6 +518,44 @@ export function createRuntimeHost(options: {
     agent.stabilityTimer = null;
     agent.recreateAttempts = 0;
     agent.recreateReason = null;
+  };
+
+  const clearWatchdog = (agent: ManagedAgent): void => {
+    if (agent.watchdogTimer) {
+      clearTimeout(agent.watchdogTimer);
+      agent.watchdogTimer = null;
+    }
+  };
+
+  const armWatchdog = (agent: ManagedAgent, session: RuntimeSession, kind: "init" | "turn"): void => {
+    clearWatchdog(agent);
+    if (agent.stopped || agent.session !== session) return;
+    const waitingForTool = kind === "turn" && agent.activeToolIds.size > 0;
+    const timeoutMs = kind === "init"
+      ? watchdogPolicy.initTimeoutMs
+      : (waitingForTool ? watchdogPolicy.toolIdleTimeoutMs : watchdogPolicy.turnIdleTimeoutMs);
+    const generation = agent.generation;
+    agent.watchdogTimer = setTimeout(() => {
+      agent.watchdogTimer = null;
+      if (agent.stopped || agent.session !== session || agent.generation !== generation) return;
+      const phase = kind === "init"
+        ? "waiting for session initialization"
+        : (waitingForTool ? "waiting for tool completion" : "waiting for model response");
+      const reason = `${agent.adapter.id} runtime stalled after ${timeoutMs}ms (${phase})`;
+      log("runtime watchdog triggered", agent.config.agentId, reason);
+      const wasInTurn = agent.turnInProgress || agent.busy;
+      agent.activeToolIds.clear();
+      if (wasInTurn) {
+        agent.turnInProgress = false;
+        agent.busy = false;
+        emit({ type: "runtime", agentId: agent.config.agentId, event: { type: "error", message: reason } });
+        emit({ type: "activity", agentId: agent.config.agentId, activity: "idle", activityKind: "idle", detailKind: "turn_ended" });
+        agent.stateStore?.clearCurrentInboxSource?.();
+        finalizeReminderContexts(agent, reason);
+      }
+      replaceSession(agent, session, reason);
+    }, timeoutMs);
+    agent.watchdogTimer.unref?.();
   };
 
   const setRecord = (agent: ManagedAgent, record: DeliveryRecord, status: DeliveryStatus): DeliveryRecord => {
@@ -899,7 +957,12 @@ export function createRuntimeHost(options: {
         return { status: "deferred", deliveryId: record.deliveryId, reason: "runtime session replaced before input result" };
       }
       if (result.status !== "accepted" && !busy) agent.busy = false;
-      if (result.status === "accepted") markSessionStable(agent, session);
+      if (result.status === "accepted") {
+        markSessionStable(agent, session);
+        if (!busy) armWatchdog(agent, session, "turn");
+      } else if (result.status === "deferred" && !busy && !agent.turnInProgress && !agent.watchdogTimer) {
+        armWatchdog(agent, session, "init");
+      }
       return resultFor(agent, record, result);
     } catch (error) {
       if (!busy) agent.busy = false;
@@ -1017,7 +1080,9 @@ export function createRuntimeHost(options: {
 
   const replaceSession = (agent: ManagedAgent, session: RuntimeSession, reason: string): void => {
     if (agent.session !== session || agent.stopped) return;
-    agent.session = null; agent.busy = false; agent.submitting = false; agent.generation += 1;
+    clearWatchdog(agent);
+    agent.activeToolIds.clear();
+    agent.session = null; agent.busy = false; agent.turnInProgress = false; agent.submitting = false; agent.generation += 1;
     agent.recreateReason = reason;
     if (agent.stabilityTimer) clearTimeout(agent.stabilityTimer);
     agent.stabilityTimer = null;
@@ -1034,8 +1099,10 @@ export function createRuntimeHost(options: {
 
   const recoverConfiguration = (agent: ManagedAgent, session: RuntimeSession, message: string): void => {
     if (agent.session !== session || agent.stopped) return;
+    clearWatchdog(agent);
+    agent.activeToolIds.clear();
     agent.disabledReason = `runtime configuration recovery in progress: ${message}`;
-    agent.session = null; agent.busy = false; agent.submitting = false; agent.generation += 1;
+    agent.session = null; agent.busy = false; agent.turnInProgress = false; agent.submitting = false; agent.generation += 1;
     if (agent.stabilityTimer) clearTimeout(agent.stabilityTimer);
     agent.stabilityTimer = null;
     for (const record of agent.records.values()) {
@@ -1263,8 +1330,10 @@ export function createRuntimeHost(options: {
           if (isActiveDelivery(record.status)) agent.piOverflowCompactionFailed.add(record.input.inputId);
         }
       }
+      if (agent.turnInProgress || agent.busy) armWatchdog(agent, session, "turn");
     }
     if (event.type === "session-init") {
+      if (!agent.turnInProgress && !agent.busy) clearWatchdog(agent);
       agent.config.sessionId = event.sessionId;
       emit({ type: "session", agentId: agent.config.agentId, runtime: agent.adapter.id, sessionId: event.sessionId, launchId: agent.launchId,
         ...(event.model ? { model: event.model } : {}), ...(event.reasoningEffort ? { reasoningEffort: event.reasoningEffort } : {}) });
@@ -1280,9 +1349,13 @@ export function createRuntimeHost(options: {
       agent.turnInProgress = true;
       agent.turnHadFailure = false;
       agent.turnHadAuthenticatedOutput = false;
+      agent.activeToolIds.clear();
       markSessionStable(agent, session);
+      armWatchdog(agent, session, "turn");
       emit({ type: "activity", agentId: agent.config.agentId, activity: "working", activityKind: "working", detailKind: "turn_started" });
     } else if (event.type === "turn-end") {
+      clearWatchdog(agent);
+      agent.activeToolIds.clear();
       for (const [inputId, machine] of agent.compactionMachines) {
         if (machine.recordSnapshot.sessionGeneration !== agent.generation) continue;
         machine.close();
@@ -1317,7 +1390,20 @@ export function createRuntimeHost(options: {
       queueMicrotask(() => { void scanAndPromoteAcceptedInboxUpdates(agent); });
     } else if (event.type === "activity") {
       if (agent.turnInProgress && event.activity !== "internal") agent.turnHadAuthenticatedOutput = true;
+      if (event.activity === "tool") {
+        agent.activeToolIds.add(event.toolId || `__anon_${++agent.anonToolSeq}`);
+      }
+      if (agent.turnInProgress || agent.busy) armWatchdog(agent, session, "turn");
       emit({ type: "activity", agentId: agent.config.agentId, activity: event.activity, activityKind: event.activity });
+    } else if (event.type === "tool-result") {
+      if (event.toolId) agent.activeToolIds.delete(event.toolId);
+      else {
+        const anon = [...agent.activeToolIds].find((id) => id.startsWith("__anon_"));
+        if (anon) agent.activeToolIds.delete(anon);
+      }
+      if (agent.turnInProgress || agent.busy) armWatchdog(agent, session, "turn");
+    } else if (event.type === "text-delta") {
+      if (agent.turnInProgress || agent.busy) armWatchdog(agent, session, "turn");
     } else if (event.type === "input-error") {
       const record = event.inputId
         ? agent.records.get(event.inputId) ?? [...agent.records.values()].find((candidate) => candidate.input.inputId === event.inputId)
@@ -1358,7 +1444,13 @@ export function createRuntimeHost(options: {
         return;
       }
       const submittedWhileBusy = record.input.kind === "inbox_update" || record.input.kind === "inbox-update";
-      if (!submittedWhileBusy) agent.busy = false;
+      if (!submittedWhileBusy) {
+        agent.busy = false;
+        if (!agent.turnInProgress) {
+          clearWatchdog(agent);
+          agent.activeToolIds.clear();
+        }
+      }
       record.reason = event.message;
       record.retryable = event.retryable;
       const classifiedCategory = event.errorCategory ?? classifyStrictProviderError(buildStrictProviderErrorInput({
@@ -1408,7 +1500,8 @@ export function createRuntimeHost(options: {
       const readiness = agent.adapter.probe ? await agent.adapter.probe({ agentId: agent.config.agentId,
         workspaceDir: agent.config.workspaceDir, stateDir: agent.config.stateDir,
         env: { LARKIN_PI_COMMAND: process.env.LARKIN_PI_COMMAND, LARKIN_CODEX_COMMAND: process.env.LARKIN_CODEX_COMMAND,
-          LARKIN_CLAUDE_COMMAND: process.env.LARKIN_CLAUDE_COMMAND, ...probeEnv } })
+          LARKIN_CLAUDE_COMMAND: process.env.LARKIN_CLAUDE_COMMAND, LARKIN_CURSOR_COMMAND: process.env.LARKIN_CURSOR_COMMAND,
+          LARKIN_ANTIGRAVITY_COMMAND: process.env.LARKIN_ANTIGRAVITY_COMMAND, ...probeEnv } })
         : { runtime: agent.adapter.id, state: "ready" as const };
       if (!agent.authFailureActive) agent.readiness = readiness;
       if (readiness.state !== "ready") throw new RuntimePrerequisiteError(readiness);
@@ -1622,6 +1715,8 @@ export function createRuntimeHost(options: {
           if (previous.retryTimer) clearTimeout(previous.retryTimer);
           if (previous.deliveryRetryTimer) turnEndRetryScheduler.clearTimeout(previous.deliveryRetryTimer);
           if (previous.stabilityTimer) clearTimeout(previous.stabilityTimer);
+          clearWatchdog(previous);
+          previous.activeToolIds.clear();
           const previousFailure = currentAuthFailure(previous);
           const scoped = Boolean(previousFailure
             && authFailureAppliesTo({
@@ -1632,7 +1727,8 @@ export function createRuntimeHost(options: {
           const candidate: ManagedAgent = {
             ...previous, config, adapter, session, launchId: crypto.randomUUID(), busy: false, submitting: false,
             starting: null, retryAfterSubmit: false, generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null,
-            recreateAttempts: 0, stabilityTimer: null, recreateReason: null, stopped: false,
+            recreateAttempts: 0, stabilityTimer: null, recreateReason: null,
+            watchdogTimer: null, activeToolIds: new Set(), anonToolSeq: 0, stopped: false,
             disabledReason: null, configurationRecovery: null,
             authFailureActive: scoped && previous.authFailureActive,
             authFailureKind: scoped ? previous.authFailureKind : null,
@@ -1693,7 +1789,8 @@ export function createRuntimeHost(options: {
       const readiness = agent.adapter.probe ? await agent.adapter.probe({ agentId: agent.config.agentId,
         workspaceDir: agent.config.workspaceDir, stateDir: agent.config.stateDir,
         env: { LARKIN_PI_COMMAND: process.env.LARKIN_PI_COMMAND, LARKIN_CODEX_COMMAND: process.env.LARKIN_CODEX_COMMAND,
-          LARKIN_CLAUDE_COMMAND: process.env.LARKIN_CLAUDE_COMMAND, ...probeEnv } })
+          LARKIN_CLAUDE_COMMAND: process.env.LARKIN_CLAUDE_COMMAND, LARKIN_CURSOR_COMMAND: process.env.LARKIN_CURSOR_COMMAND,
+          LARKIN_ANTIGRAVITY_COMMAND: process.env.LARKIN_ANTIGRAVITY_COMMAND, ...probeEnv } })
         : { runtime: agent.adapter.id, state: "ready" as const };
       if (readiness.state !== "ready") throw new RuntimePrerequisiteError(readiness);
       const previousRef = previousSessionRefFor(oldSession, "operator reset");
@@ -1952,7 +2049,8 @@ export function createRuntimeHost(options: {
           records: new Map(persisted.records.map((record) => [record.deliveryId, record])),
           byMessage: new Map(persisted.records.map((record) => [record.messageId, record.deliveryId])),
           generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null, recreateAttempts: 0,
-          stabilityTimer: null, recreateReason: null, stopped: false, disabledReason: null,
+          stabilityTimer: null, recreateReason: null, watchdogTimer: null, activeToolIds: new Set(), anonToolSeq: 0,
+          stopped: false, disabledReason: null,
           configurationRecovery: null, stateStore,
           compactionBreaker: config.runtime === "pi" && stateStore
             ? new PiCompactionBreaker(config.stateDir ?? path.join(config.workspaceDir, ".larkin", "agents", config.agentId), {
@@ -2098,6 +2196,8 @@ export function createRuntimeHost(options: {
       if (agent.retryTimer) clearTimeout(agent.retryTimer);
       clearDeliveryRetryTimer(agent);
       if (agent.stabilityTimer) clearTimeout(agent.stabilityTimer);
+      clearWatchdog(agent);
+      agent.activeToolIds.clear();
       if (agent.busy) await agent.session?.cancel(reason);
       await agent.session?.close(reason);
       // A queued Pi initializer cannot be cancelled through the public adapter

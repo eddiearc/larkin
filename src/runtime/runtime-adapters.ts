@@ -73,6 +73,15 @@ interface ProcessLike {
   kill(signal?: NodeJS.Signals): boolean;
 }
 
+function terminateChildProcess(proc: ProcessLike, graceMs = 2_000): void {
+  proc.kill("SIGTERM");
+  const timer = setTimeout(() => { proc.kill("SIGKILL"); }, graceMs);
+  timer.unref?.();
+  const clear = (): void => { clearTimeout(timer); };
+  proc.once("exit", clear);
+  proc.once("error", clear);
+}
+
 export interface PiSessionProcessLike {
   readonly policyManaged?: boolean;
   readonly sessionId?: string | null;
@@ -307,7 +316,7 @@ class CodexSession extends EventSession {
     if (this.threadId && this.activeTurnId) this.request("turn/interrupt", { threadId: this.threadId, turnId: this.activeTurnId });
   }
 
-  async close(_reason: string): Promise<void> { this.process.kill("SIGTERM"); }
+  async close(_reason: string): Promise<void> { terminateChildProcess(this.process); }
 
   private request(method: string, params: unknown, inputId?: string): number {
     const id = ++this.requestId;
@@ -596,7 +605,7 @@ class ClaudeSession extends EventSession {
   }
 
   async cancel(_reason: string): Promise<void> { this.process.kill("SIGINT"); }
-  async close(_reason: string): Promise<void> { this.process.stdin?.end?.(); this.process.kill("SIGTERM"); }
+  async close(_reason: string): Promise<void> { this.process.stdin?.end?.(); terminateChildProcess(this.process); }
 
   private writeUser(input: RuntimeInput): Promise<RuntimeInputResult> {
     return writeLine(this.process.stdin, {
@@ -698,7 +707,7 @@ class CursorAcpSession extends EventSession {
     if (this.currentSessionId) void writeLine(this.process.stdin, { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.currentSessionId } }, "cancel");
   }
 
-  async close(_reason: string): Promise<void> { this.process.stdin?.end?.(); this.process.kill("SIGTERM"); }
+  async close(_reason: string): Promise<void> { this.process.stdin?.end?.(); terminateChildProcess(this.process); }
 
   private async send(input: RuntimeInput): Promise<RuntimeInputResult> {
     if (!this.currentSessionId) return { status: "deferred", inputId: input.inputId, reason: "Cursor session is not initialized" };
@@ -945,10 +954,7 @@ class AntigravitySession extends EventSession {
     });
     process.once("exit", (code, signal) => {
       this.exited = true;
-      if (this.closeTimer) {
-        clearTimeout(this.closeTimer);
-        this.closeTimer = null;
-      }
+      this.clearCloseTimers();
       const detail = this.stderrTail.trim();
       if (this.busy) {
         this.flushText();
@@ -978,10 +984,7 @@ class AntigravitySession extends EventSession {
     });
     process.once("error", (error) => {
       this.exited = true;
-      if (this.closeTimer) {
-        clearTimeout(this.closeTimer);
-        this.closeTimer = null;
-      }
+      this.clearCloseTimers();
       for (const queued of this.gated.splice(0)) {
         queued.resolve({ status: "rejected", inputId: queued.input.inputId, retryable: true, reason: error.message });
       }
@@ -993,12 +996,18 @@ class AntigravitySession extends EventSession {
   get sessionId(): string | null { return this.currentSessionId; }
 
   async prompt(input: RuntimeInput): Promise<RuntimeInputResult> {
+    if (this.closing || this.exited) {
+      return { status: "rejected", inputId: input.inputId, retryable: true, reason: "Antigravity session is closed" };
+    }
     if (!this.initialized) return { status: "deferred", inputId: input.inputId, reason: "Antigravity session is not initialized" };
     if (this.busy) return this.busyInput(input);
     return this.startTurn(input);
   }
 
   async busyInput(input: RuntimeInput): Promise<RuntimeInputResult> {
+    if (this.closing || this.exited) {
+      return { status: "rejected", inputId: input.inputId, retryable: true, reason: "Antigravity session is closed" };
+    }
     if (!this.initialized) return { status: "deferred", inputId: input.inputId, reason: "Antigravity session is not initialized" };
     if (!this.busy) return this.startTurn(input);
     return new Promise((resolve) => this.gated.push({ input, resolve }));
@@ -1008,6 +1017,9 @@ class AntigravitySession extends EventSession {
 
   async close(_reason: string): Promise<void> {
     this.closing = true;
+    for (const queued of this.gated.splice(0)) {
+      queued.resolve({ status: "rejected", inputId: queued.input.inputId, retryable: true, reason: "Antigravity session closed" });
+    }
     this.process.stdin?.end?.();
     if (this.exited) return;
     await new Promise<void>((resolve) => {
@@ -1015,12 +1027,19 @@ class AntigravitySession extends EventSession {
       if (!this.closeTimer) {
         this.closeTimer = setTimeout(() => {
           this.closeTimer = null;
-          if (!this.exited) this.process.kill("SIGTERM");
+          if (!this.exited) terminateChildProcess(this.process, this.closeGraceMs);
           for (const done of this.closeResolvers.splice(0)) done();
         }, this.closeGraceMs);
         this.closeTimer.unref?.();
       }
     });
+  }
+
+  private clearCloseTimers(): void {
+    if (this.closeTimer) {
+      clearTimeout(this.closeTimer);
+      this.closeTimer = null;
+    }
   }
 
   private async startTurn(input: RuntimeInput): Promise<RuntimeInputResult> {

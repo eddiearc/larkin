@@ -42,6 +42,7 @@ test("channel normalization preserves topic, mention, and bot identity inputs", 
     content: "hello",
     createTime: "1700000000000",
     threadId: "omt_topic",
+    replyToMessageId: "om_quoted_parent",
     rootId: "om_topic_root",
     mentionedBot: false,
     mentionAll: true,
@@ -55,6 +56,7 @@ test("channel normalization preserves topic, mention, and bot identity inputs", 
     content: "hello",
     create_time: "1700000000000",
     thread_id: "omt_topic",
+    parent_id: "om_quoted_parent",
     root_id: "om_topic_root",
     _mentioned_bot: true,
     _mention_all: true,
@@ -115,6 +117,26 @@ test("envelope construction preserves sender semantics and escapes untrusted sig
   assert.equal(envelope.content, "hello", "an @ is a structured fact, not text appended to the message");
   assert.equal(envelope.mentions_you, true);
   assert.equal(envelope.timestamp, "2023-11-14T22:13:20.000Z");
+  assert.equal("parent_id" in envelope, false, "non-reply messages omit parent_id");
+  assert.equal("root_id" in envelope, false, "non-reply messages omit root_id");
+
+  const replyEvent = policy.normalizeChannelMessage({
+    chatId: "oc_1234567890",
+    chatType: "group",
+    senderId: "ou_sender",
+    messageId: "om_reply",
+    content: "look at this image",
+    replyToMessageId: "om_quoted_img",
+    rootId: "om_root_chain",
+    mentionedBot: true,
+  });
+  const replyEnvelope = policy.createMessageEnvelope({
+    agent: { botOpenId: "ou_bot", botName: "Larkin" },
+    event: replyEvent,
+    seq: 8,
+  });
+  assert.equal(replyEnvelope.parent_id, "om_quoted_img");
+  assert.equal(replyEnvelope.root_id, "om_root_chain");
 });
 
 test("other bots are agents and mention-all never adds the directed-mention annotation", () => {
@@ -149,7 +171,7 @@ test("real host channel wiring persists every non-self message and only delivers
     const replyFile = path.join(stateDir, "feishu-replyctx.json");
     const scenarios = [
       { chatId: "oc_human_quiet", chatType: "group", senderId: "ou_human_1", messageId: "om_human_quiet", content: "quiet human" },
-      { chatId: "oc_human_mention", chatType: "group", senderId: "ou_human_2", messageId: "om_human_mention", content: "mentioned human", mentionedBot: true },
+      { chatId: "oc_human_mention", chatType: "group", senderId: "ou_human_2", messageId: "om_human_mention", content: "mentioned human", mentionedBot: true, replyToMessageId: "om_quoted_parent", rootId: "om_quoted_root" },
       { chatId: "oc_human_whitelist", chatType: "group", senderId: "ou_human_3", messageId: "om_human_whitelist", content: "whitelisted human" },
       { chatId: "oc_human_dm", chatType: "p2p", senderId: "ou_human_4", messageId: "om_human_dm", content: "direct human" },
       { chatId: "oc_bot_whitelist", chatType: "group", senderId: "cli_otherBot1", messageId: "om_bot_whitelist", content: "bot in whitelist", senderIsBot: true },
@@ -243,6 +265,12 @@ const timer = setInterval(() => {
     assert.deepEqual(inbox.filter((message) => message.wake === true).map((message) => message.message_id), [
       "om_human_mention", "om_human_whitelist", "om_human_dm", "om_bot_exact",
     ]);
+    const mentionedInboxRow = inbox.find((message) => message.message_id === "om_human_mention");
+    assert.equal(mentionedInboxRow.parent_id, "om_quoted_parent");
+    assert.equal(mentionedInboxRow.root_id, "om_quoted_root");
+    const quietInboxRow = inbox.find((message) => message.message_id === "om_human_quiet");
+    assert.equal("parent_id" in quietInboxRow, false);
+    assert.equal("root_id" in quietInboxRow, false);
 
     const delivered = JSON.parse(result.stdout).deliveries;
     assert.deepEqual(delivered.map((message) => message.message_id), [

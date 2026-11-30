@@ -567,7 +567,7 @@ export function runAgentCli(
           typeof row.parent_id === "string" && /^om_[A-Za-z0-9_-]+$/.test(row.parent_id) && !polledMessageIds.has(row.parent_id)
             ? [row.parent_id] : []))];
         const quotedHint = missingQuotedParentIds.length
-          ? `Quoted reply (parent_id: ${missingQuotedParentIds.join(", ")}): if the quoted content is needed and not already in context, read it via \`larkin im +messages-mget --message-ids ${missingQuotedParentIds.join(",")} --no-reactions --json\`.`
+          ? `Quotes ${missingQuotedParentIds.join(", ")}; read parent_id if needed.`
           : null;
         const nextAction = polled.polledThisTurn
           ? `No new messages. This turn already polled ${polled.polledThisTurn.join(", ")}. Read them with \`larkin im +messages-mget --message-ids ${polled.polledThisTurn.join(",")} --no-reactions --json\`, then continue the work they ask for.`

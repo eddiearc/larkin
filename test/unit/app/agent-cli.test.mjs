@@ -477,7 +477,7 @@ test("inbox check is repeatable and content-light while poll direct-acks a bound
     f.store.appendNdjson("inbox", { message_id: "om_q_reply", chat_id: "oc_q", content: "what did this say?", parent_id: "om_q_old", root_id: "om_q_old" });
     const quotedPoll = JSON.parse(f.run(["inbox", "poll", "--target", "chat:oc_q"]).stdout);
     assert.equal(quotedPoll.events[0].parent_id, "om_q_old");
-    assert.match(quotedPoll.next_action, /Quoted reply \(parent_id: om_q_old\): if the quoted content is needed and not already in context, read it via `larkin im \+messages-mget --message-ids om_q_old --no-reactions --json`\./);
+    assert.equal(quotedPoll.next_action, "Quotes om_q_old; read parent_id if needed.");
 
     // When the quoted parent message is already present in the same polled batch, omit the redundant pointer.
     f.store.appendNdjson("inbox", { message_id: "om_q_parent_here", chat_id: "oc_q2", content: "original" });

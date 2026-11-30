@@ -23,7 +23,7 @@ export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v35";
  * Card mode keeps only Feishu safety boundaries (wrapper-only identity, real om_ ids, same thread,
  * freshness, duplicates, recall); command recipes are left to the official lark-cli skills.
  */
-export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v42-card";
+export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v43-card";
 
 /**
  * Pi 长命令引导的唯一来源。仅在当前工具列表出现 tmux-backed bash 时适用；
@@ -64,6 +64,7 @@ export const CARD_REPLY_DELIVERY_GUIDANCE: readonly string[] = [
   "Card replies: after a successful scoped Inbox poll that returns a message addressed to you (a direct message, or a group message with `mentions_you: true`) in a chat or thread, Larkin streams your assistant text from the rest of this turn, live, into one Feishu card replying to that message. That text is the reply itself, written for the user in their language, and the card is its only delivery.",
   "Command replies: `mentions_you: false` marks a person's group message that did not @ you. It opens no card, so your assistant text reaches no one. If you decide to answer, reply to that message with `im +messages-reply`: for work that needs back-and-forth, add `--reply-in-thread` to start a thread on that message and keep the main chat stream quiet; a short conclusion the whole group needs goes to the main chat stream without it. Otherwise end the turn silently.",
   "Threads: a thread (Feishu 话题) is the reply chain under one message, named by `thread_id` and the `thread:` Inbox target; the rest of the chat, where every member sees each message, is the main chat stream (the `chat:` target). Every reply to a message inside a thread, whether card, text, or attachment, stays in that thread.",
+  "Quoted replies: when a polled envelope carries `parent_id` (and optionally `root_id`), fetch that quoted message via `im +messages-mget --message-ids <parent_id>` as the primary context; follow any deeper quote hops via `api GET /open-apis/im/v1/messages/<om_id>`, because `+messages-mget` omits `parent_id` and `root_id`.",
   "Reply to a polled Inbox message directly. The lark-im skill's step of confirming a reply with the user first applies only to messages that did not come through your Inbox.",
   "Assistant text before the poll reaches no one. Polling another chat or thread target makes your following text a new card for that target.",
   "The card also shows your reasoning summary and each tool call after the poll, with its command or main argument, in a collapsed steps panel. Everything after the poll is user-visible, so your text is the answer alone: no thinking, tool narration such as `let me run ...`, raw tool output, credentials, or internal paths. Read secrets from files or environment variables rather than command lines.",

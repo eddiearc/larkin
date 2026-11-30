@@ -318,3 +318,27 @@ test("error, offline, and fallback clears never add a DONE reaction", () => {
   assert.equal(deletes().length, 1);
   assert.equal(calls.filter(({ args }) => args.some((arg) => typeof arg === "string" && arg.includes("DONE"))).length, 0);
 });
+
+test("larkApi sends query parameters via --params and strips inline query strings from path", () => {
+  const { eye, calls } = createHarness();
+  let explicitResult = null;
+  eye.larkApi(agent, "GET", "/open-apis/contact/v3/users/ou_123", null, { user_id_type: "open_id", ignored: undefined }, (_error, result) => {
+    explicitResult = result;
+  });
+  assert.deepEqual(explicitResult, { ok: true });
+  assert.deepEqual(calls[0].args, [
+    "api", "GET", "/open-apis/contact/v3/users/ou_123",
+    "--params", JSON.stringify({ user_id_type: "open_id" }),
+  ]);
+
+  let splitResult = null;
+  eye.larkApi(agent, "GET", "/open-apis/contact/v3/users/ou_456?user_id_type=open_id&department_id_type=open_department_id", null, (_error, result) => {
+    splitResult = result;
+  });
+  assert.deepEqual(splitResult, { ok: true });
+  assert.deepEqual(calls[1].args, [
+    "api", "GET", "/open-apis/contact/v3/users/ou_456",
+    "--params", JSON.stringify({ user_id_type: "open_id", department_id_type: "open_department_id" }),
+  ]);
+  assert.equal(calls.every(({ args }) => !args[2].includes("?")), true, "lark-cli 1.0.100 rejects query strings in api <path>");
+});

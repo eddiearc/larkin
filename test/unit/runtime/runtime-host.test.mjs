@@ -2616,3 +2616,184 @@ test("RuntimeHost persists the depth-1 previous archive across reset and start()
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("RuntimeHost watchdog recovers a stalled turn, clears idle/error signals, and redelivers unconsumed work", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-watchdog-turn-"));
+  const agentId = "cli_watchdogTurnA1";
+  const store = createAgentStateStore(root, agentId);
+  const sessions = [];
+  const adapter = {
+    id: "antigravity",
+    capabilities: {},
+    async createSession() {
+      const session = new FakeSession();
+      session.sessionId = `conv-${sessions.length + 1}`;
+      sessions.push(session);
+      return session;
+    },
+  };
+  const events = [];
+  const host = createRuntimeHost({
+    adapterFor: () => adapter,
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    retryPolicy: { baseDelayMs: 10, maxDelayMs: 20, maxAttempts: 3 },
+    watchdogPolicy: { initTimeoutMs: 60, turnIdleTimeoutMs: 45, toolIdleTimeoutMs: 160 },
+  });
+  host.subscribe((event) => events.push(event));
+  try {
+    await host.start([{ agentId, name: "watchdog", runtime: "antigravity", model: "model", workspaceDir: "/tmp", stateDir: root }]);
+    const envelope = {
+      message_id: "om_stalled_1",
+      target: "chat:oc_watchdog",
+      chat_id: "oc_watchdog",
+      thread_id: null,
+      content: "hello",
+    };
+    store.appendCanonicalInboxOnce(envelope);
+    const receipt = await host.deliver(agentId, envelope);
+    assert.equal(receipt.status, "accepted");
+    sessions[0].emit({ type: "turn-start" });
+
+    // Wait for watchdog to detect the silent stall and spin up replacement session[1].
+    const deadline = Date.now() + 1_500;
+    while ((sessions.length < 2 || sessions[1].prompts.length < 1) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(sessions[0].closes.length, 1, "stalled session must be closed");
+    assert.match(sessions[0].closes[0], /waiting for model response/);
+    assert.equal(sessions.length, 2, "watchdog must trigger session replacement");
+    assert.equal(sessions[1].prompts.length, 1, "unconsumed delivery must be redelivered to replacement session");
+    assert.equal(events.some((e) => e.type === "runtime" && e.event.type === "error" && /waiting for model response/.test(e.event.message)), true);
+    assert.equal(events.some((e) => e.type === "activity" && e.activity === "idle" && e.detailKind === "turn_ended"), true);
+  } finally {
+    await host.shutdown("done");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("RuntimeHost watchdog extends timeout while a tool is active and resets on streaming progress", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-watchdog-tool-"));
+  const agentId = "cli_watchdogToolA1";
+  const store = createAgentStateStore(root, agentId);
+  const sessions = [];
+  const adapter = {
+    id: "codex",
+    capabilities: {},
+    async createSession() {
+      const session = new FakeSession();
+      session.sessionId = `thread-${sessions.length + 1}`;
+      sessions.push(session);
+      return session;
+    },
+  };
+  const host = createRuntimeHost({
+    adapterFor: () => adapter,
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    retryPolicy: { baseDelayMs: 10, maxDelayMs: 20, maxAttempts: 3 },
+    watchdogPolicy: { initTimeoutMs: 60, turnIdleTimeoutMs: 50, toolIdleTimeoutMs: 220 },
+  });
+  try {
+    await host.start([{ agentId, name: "tool-watch", runtime: "codex", model: "model", workspaceDir: "/tmp", stateDir: root }]);
+    const envelope = {
+      message_id: "om_long_tool_1",
+      target: "chat:oc_tool",
+      chat_id: "oc_tool",
+      thread_id: null,
+      content: "run build",
+    };
+    store.appendCanonicalInboxOnce(envelope);
+    await host.deliver(agentId, envelope);
+    sessions[0].emit({ type: "turn-start" });
+    sessions[0].emit({ type: "activity", activity: "tool", name: "run_command", toolId: "tool-1" });
+
+    // Sleep longer than turnIdleTimeoutMs (50ms) but shorter than toolIdleTimeoutMs (220ms).
+    await new Promise((resolve) => setTimeout(resolve, 110));
+    assert.equal(sessions[0].closes.length, 0, "healthy long-running tool must not be killed by model-silence timeout");
+
+    // Finish tool, stream text deltas, and finish turn.
+    sessions[0].emit({ type: "tool-result", toolId: "tool-1", name: "run_command", ok: true });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    sessions[0].emit({ type: "text-delta", text: "build passed" });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    sessions[0].emit({ type: "turn-end", sessionId: "thread-1" });
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.equal(sessions[0].closes.length, 0, "progress resets watchdog and turn-end disarms it");
+    assert.equal(sessions.length, 1);
+
+    // A tool that genuinely hangs past toolIdleTimeoutMs is still recovered.
+    const hungEnvelope = {
+      message_id: "om_hung_tool_2",
+      target: "chat:oc_tool",
+      chat_id: "oc_tool",
+      thread_id: null,
+      content: "hung tool",
+    };
+    store.appendCanonicalInboxOnce(hungEnvelope);
+    await host.deliver(agentId, hungEnvelope);
+    sessions[0].emit({ type: "turn-start" });
+    sessions[0].emit({ type: "activity", activity: "tool", name: "run_command", toolId: "tool-hung" });
+    const deadline = Date.now() + 1_500;
+    while (sessions.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(sessions[0].closes.length, 1);
+    assert.match(sessions[0].closes[0], /waiting for tool completion/);
+  } finally {
+    await host.shutdown("done");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("RuntimeHost watchdog replaces a session that hangs during initialization before session-init", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-watchdog-init-"));
+  const agentId = "cli_watchdogInitA1";
+  const store = createAgentStateStore(root, agentId);
+  const sessions = [];
+  const adapter = {
+    id: "antigravity",
+    capabilities: {},
+    async createSession() {
+      const index = sessions.length;
+      const session = new FakeSession();
+      if (index === 0) {
+        session.prompt = async (input) => ({ status: "deferred", inputId: input.inputId, reason: "session is not initialized" });
+      }
+      sessions.push(session);
+      return session;
+    },
+  };
+  const host = createRuntimeHost({
+    adapterFor: () => adapter,
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    retryPolicy: { baseDelayMs: 10, maxDelayMs: 20, maxAttempts: 3 },
+    watchdogPolicy: { initTimeoutMs: 45, turnIdleTimeoutMs: 200, toolIdleTimeoutMs: 400 },
+  });
+  try {
+    await host.start([{ agentId, name: "init-watch", runtime: "antigravity", model: "model", workspaceDir: "/tmp", stateDir: root }]);
+    const envelope = {
+      message_id: "om_init_hang_1",
+      target: "chat:oc_init",
+      chat_id: "oc_init",
+      thread_id: null,
+      content: "ping",
+    };
+    store.appendCanonicalInboxOnce(envelope);
+    const receipt = await host.deliver(agentId, envelope);
+    assert.equal(receipt.status, "deferred");
+
+    const deadline = Date.now() + 1_500;
+    while ((sessions.length < 2 || sessions[1].prompts.length < 1) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(sessions[0].closes.length, 1, "hung startup session must be replaced");
+    assert.match(sessions[0].closes[0], /waiting for session initialization/);
+    assert.equal(sessions.length, 2);
+    assert.equal(sessions[1].prompts.length, 1, "pending message must be delivered once replacement session starts");
+  } finally {
+    await host.shutdown("done");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

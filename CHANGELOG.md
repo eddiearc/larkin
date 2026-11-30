@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.33
+
+Inbound Feishu Inbox envelopes now preserve quoted/replied `parent_id` (from `@larksuite/channel`'s `replyToMessageId`) and `root_id` when present, so Agents can follow reply chains directly via `larkin api GET /open-apis/im/v1/messages/<parent_id>` instead of guessing from recent chat history. `larkApi` now passes query parameters through `--params` and strips inline query strings from `<path>`, fixing `fetchSenderSignature` compatibility with `lark-cli` 1.0.100+. `RuntimeHost` now supervises all runtimes (`codex`, `claude`, `cursor`, `antigravity`, `pi`) with a two-state inactivity watchdog (60s init wait, 180s model-response silence, 900s active-tool silence, configurable via `LARKIN_SESSION_INIT_TIMEOUT_MS`, `LARKIN_TURN_IDLE_TIMEOUT_MS`, `LARKIN_TURN_TOOL_IDLE_TIMEOUT_MS`) and `SIGTERM`→`SIGKILL` escalation on child-process close, automatically clearing stuck turns and replacing hung runtime processes. `RuntimeHost` also forwards `LARKIN_CURSOR_COMMAND` and `LARKIN_ANTIGRAVITY_COMMAND` into readiness probes.
+
 ## 0.5.32
 
 A streaming card no longer posts as soon as the Agent runs a tool after polling a message. It opens on the first non-blank answer text, or once tool work after the poll has run for 15 seconds without answer text, and shows the steps run before it opened. An Agent that checks something and then decides to stay silent leaves no empty card in the chat; blank text does not count as an answer. A card that has not been posted yet answers the newest same-chat message it covers, and a failure card shows the steps run so far.

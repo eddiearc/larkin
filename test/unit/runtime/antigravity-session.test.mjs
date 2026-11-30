@@ -174,3 +174,19 @@ test("Antigravity classifies invalid model, auth errors, cancel, and process clo
   await closing;
   assert.deepEqual(events.at(-1), { type: "closed", code: 0, signal: null });
 });
+
+test("Antigravity rejects queued busyInput and rejects prompts after close", async () => {
+  const { child, session } = await startSession();
+  child.send({ event: "init", conversation_id: "conv-close", init: { cwd: "/tmp/agy-workspace" } });
+  await flush();
+  await session.prompt({ inputId: "i1", kind: "initial", text: "first" });
+  const queued = session.busyInput({ inputId: "i2", kind: "inbox_update", text: "second" });
+  const closing = session.close("replace after stall");
+  const rejected = await queued;
+  assert.equal(rejected.status, "rejected");
+  assert.equal(rejected.retryable, true);
+  const afterClose = await session.prompt({ inputId: "i3", kind: "initial", text: "late" });
+  assert.equal(afterClose.status, "rejected");
+  child.emit("exit", 0, null);
+  await closing;
+});

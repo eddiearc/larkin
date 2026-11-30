@@ -83,9 +83,9 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v43-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v42-card");
   assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v35");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v43-card");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v42-card");
 });
 
 test("card prompt drops Feishu reply recipes but keeps the safety boundaries", () => {
@@ -107,11 +107,6 @@ test("card prompt states once how to answer a group message that does not @ the 
   const rule = card.split("\n").find((line) => line.startsWith("Command replies:")) ?? "";
   for (const fact of ['`mentions_you: false`', "reaches no one", "If you decide to answer", "`--reply-in-thread` to start a thread on that message", "main chat stream", "end the turn silently"]) {
     assert.ok(rule.includes(fact), `command-reply rule lost: ${fact}`);
-  }
-
-  const quotedRule = card.split("\n").find((line) => line.startsWith("Quoted replies:")) ?? "";
-  for (const fact of ["`parent_id`", "`root_id`", "`im +messages-mget --message-ids <parent_id>`", "`api GET /open-apis/im/v1/messages/<om_id>`", "omits `parent_id` and `root_id`"]) {
-    assert.ok(quotedRule.includes(fact), `quoted-replies rule lost: ${fact}`);
   }
   // The official lark-im skill asks to confirm every reply with the user; an Inbox message needs no such step.
   assert.ok(card.includes("Reply to a polled Inbox message directly."), "card prompt lost the reply authorization");

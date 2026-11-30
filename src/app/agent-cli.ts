@@ -561,11 +561,21 @@ export function runAgentCli(
         }
         const projected = projectInboxEvents(polled.envelopes);
         const hasMore = polled.pendingCount > 0;
+        const polledMessageIds = new Set(polled.envelopes.flatMap((row) =>
+          typeof row.message_id === "string" && row.message_id ? [row.message_id] : []));
+        const missingQuotedParentIds = [...new Set(polled.envelopes.flatMap((row) =>
+          typeof row.parent_id === "string" && /^om_[A-Za-z0-9_-]+$/.test(row.parent_id) && !polledMessageIds.has(row.parent_id)
+            ? [row.parent_id] : []))];
+        const quotedHint = missingQuotedParentIds.length
+          ? `Quoted reply (parent_id: ${missingQuotedParentIds.join(", ")}): if the quoted content is needed and not already in context, read it via \`larkin im +messages-mget --message-ids ${missingQuotedParentIds.join(",")} --no-reactions --json\`.`
+          : null;
+        const nextAction = polled.polledThisTurn
+          ? `No new messages. This turn already polled ${polled.polledThisTurn.join(", ")}. Read them with \`larkin im +messages-mget --message-ids ${polled.polledThisTurn.join(",")} --no-reactions --json\`, then continue the work they ask for.`
+          : [hasMore ? "Continue polling the same Inbox scope until has_more is false." : null, quotedHint].filter(Boolean).join(" ") || null;
         emitJson(io, { version: 2, delivery: "direct_ack", at_most_once: true, ...projected,
           pending_count: polled.pendingCount, has_more: hasMore,
-          ...(polled.polledThisTurn ? { polled_this_turn: polled.polledThisTurn,
-            next_action: `No new messages. This turn already polled ${polled.polledThisTurn.join(", ")}. Read them with \`larkin im +messages-mget --message-ids ${polled.polledThisTurn.join(",")} --no-reactions --json\`, then continue the work they ask for.` }
-            : hasMore ? { next_action: "Continue polling the same Inbox scope until has_more is false." } : {}),
+          ...(polled.polledThisTurn ? { polled_this_turn: polled.polledThisTurn } : {}),
+          ...(nextAction ? { next_action: nextAction } : {}),
           seen_through_seq: polled.seenThroughSeq, consumed_delivery_ids: polled.consumedDeliveryIds });
         return 0;
       };

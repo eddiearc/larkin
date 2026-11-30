@@ -473,6 +473,19 @@ test("inbox check is repeatable and content-light while poll direct-acks a bound
     assert.equal(globalFinal.pending_count, 0);
     assert.equal(globalFinal.has_more, false);
 
+    // Quoted reply whose parent_id is outside the polled batch gets an on-demand conditional next_action pointer.
+    f.store.appendNdjson("inbox", { message_id: "om_q_reply", chat_id: "oc_q", content: "what did this say?", parent_id: "om_q_old", root_id: "om_q_old" });
+    const quotedPoll = JSON.parse(f.run(["inbox", "poll", "--target", "chat:oc_q"]).stdout);
+    assert.equal(quotedPoll.events[0].parent_id, "om_q_old");
+    assert.match(quotedPoll.next_action, /Quoted reply \(parent_id: om_q_old\): if the quoted content is needed and not already in context, read it via `larkin im \+messages-mget --message-ids om_q_old --no-reactions --json`\./);
+
+    // When the quoted parent message is already present in the same polled batch, omit the redundant pointer.
+    f.store.appendNdjson("inbox", { message_id: "om_q_parent_here", chat_id: "oc_q2", content: "original" });
+    f.store.appendNdjson("inbox", { message_id: "om_q_child_here", chat_id: "oc_q2", content: "reply", parent_id: "om_q_parent_here" });
+    const inBatchQuotedPoll = JSON.parse(f.run(["inbox", "poll", "--target", "chat:oc_q2"]).stdout);
+    assert.equal(inBatchQuotedPoll.events.length, 2);
+    assert.equal("next_action" in inBatchQuotedPoll, false);
+
     fs.writeFileSync(f.store.paths.inbox, '{"message_id":"om_bad"}\nnot-json\n');
     const deliveryBytes = fs.readFileSync(f.store.paths.runtimeDeliveries, "utf8");
     const malformed = await f.run(["inbox", "poll"], { telemetry });

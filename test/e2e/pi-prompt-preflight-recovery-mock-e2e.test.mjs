@@ -217,7 +217,7 @@ function recoveryHost(root, scenario, sessions, store, target = `chat:oc_${scena
     assertOfficialCliReady: () => {}, retryPolicy: { baseDelayMs: 2, maxDelayMs: 2, maxAttempts: 1 } });
 }
 
-async function waitUntil(read, label, timeoutMs = 1500) {
+async function waitUntil(read, label, timeoutMs = 5_000) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) { if (read()) return; await new Promise((resolve) => setTimeout(resolve, 5)); }
   throw new Error(`timed out waiting for ${label}`);

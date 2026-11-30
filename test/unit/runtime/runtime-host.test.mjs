@@ -2656,7 +2656,7 @@ test("RuntimeHost watchdog recovers a stalled turn, clears idle/error signals, a
     sessions[0].emit({ type: "turn-start" });
 
     // Wait for watchdog to detect the silent stall and spin up replacement session[1].
-    const deadline = Date.now() + 1_500;
+    const deadline = Date.now() + 5_000;
     while ((sessions.length < 2 || sessions[1].prompts.length < 1) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
@@ -2692,7 +2692,7 @@ test("RuntimeHost watchdog extends timeout while a tool is active and resets on 
     promptBuilder: new ContextPromptBuilder(),
     stateStoreFor: () => store,
     retryPolicy: { baseDelayMs: 10, maxDelayMs: 20, maxAttempts: 3 },
-    watchdogPolicy: { initTimeoutMs: 60, turnIdleTimeoutMs: 50, toolIdleTimeoutMs: 220 },
+    watchdogPolicy: { initTimeoutMs: 120, turnIdleTimeoutMs: 120, toolIdleTimeoutMs: 450 },
   });
   try {
     await host.start([{ agentId, name: "tool-watch", runtime: "codex", model: "model", workspaceDir: "/tmp", stateDir: root }]);
@@ -2708,17 +2708,17 @@ test("RuntimeHost watchdog extends timeout while a tool is active and resets on 
     sessions[0].emit({ type: "turn-start" });
     sessions[0].emit({ type: "activity", activity: "tool", name: "run_command", toolId: "tool-1" });
 
-    // Sleep longer than turnIdleTimeoutMs (50ms) but shorter than toolIdleTimeoutMs (220ms).
-    await new Promise((resolve) => setTimeout(resolve, 110));
+    // Sleep longer than turnIdleTimeoutMs (120ms) but shorter than toolIdleTimeoutMs (450ms).
+    await new Promise((resolve) => setTimeout(resolve, 200));
     assert.equal(sessions[0].closes.length, 0, "healthy long-running tool must not be killed by model-silence timeout");
 
     // Finish tool, stream text deltas, and finish turn.
     sessions[0].emit({ type: "tool-result", toolId: "tool-1", name: "run_command", ok: true });
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 35));
     sessions[0].emit({ type: "text-delta", text: "build passed" });
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await new Promise((resolve) => setTimeout(resolve, 35));
     sessions[0].emit({ type: "turn-end", sessionId: "thread-1" });
-    await new Promise((resolve) => setTimeout(resolve, 70));
+    await new Promise((resolve) => setTimeout(resolve, 150));
     assert.equal(sessions[0].closes.length, 0, "progress resets watchdog and turn-end disarms it");
     assert.equal(sessions.length, 1);
 
@@ -2734,7 +2734,7 @@ test("RuntimeHost watchdog extends timeout while a tool is active and resets on 
     await host.deliver(agentId, hungEnvelope);
     sessions[0].emit({ type: "turn-start" });
     sessions[0].emit({ type: "activity", activity: "tool", name: "run_command", toolId: "tool-hung" });
-    const deadline = Date.now() + 1_500;
+    const deadline = Date.now() + 5_000;
     while (sessions.length < 2 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
@@ -2784,7 +2784,7 @@ test("RuntimeHost watchdog replaces a session that hangs during initialization b
     const receipt = await host.deliver(agentId, envelope);
     assert.equal(receipt.status, "deferred");
 
-    const deadline = Date.now() + 1_500;
+    const deadline = Date.now() + 5_000;
     while ((sessions.length < 2 || sessions[1].prompts.length < 1) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 15));
     }

@@ -8,7 +8,8 @@ import type { ContextOverflowRearmResult, InboxDeliverySourceResolution } from "
 import { SpanKind } from "@opentelemetry/api";
 import type { ContextPromptBuilder, PreviousSessionRef } from "../agent/context-prompt.js";
 import type {
-  NormalizedRuntimeEvent, RuntimeAdapter, RuntimeInput, RuntimeInputResult, RuntimeSession,
+  NormalizedRuntimeEvent, RuntimeAdapter, RuntimeInput, RuntimeInputResult,
+  RuntimeLivenessProbe, RuntimeLivenessProbeContext, RuntimeSession,
 } from "./runtime-contracts.js";
 import { buildStrictProviderErrorInput, classifyStrictProviderError } from "./provider-error-classifier.js";
 import {
@@ -107,7 +108,8 @@ interface ManagedAgent {
   records: Map<string, DeliveryRecord>; byMessage: Map<string, string>; generation: number;
   poller: NodeJS.Timeout | null; retryTimer: NodeJS.Timeout | null; deliveryRetryTimer: NodeJS.Timeout | null; recreateAttempts: number;
   stabilityTimer: NodeJS.Timeout | null; recreateReason: string | null;
-  watchdogTimer: NodeJS.Timeout | null; activeToolIds: Set<string>; anonToolSeq: number;
+  watchdogTimer: NodeJS.Timeout | null; watchdogEpoch: number; watchdogLastProgressAt: number; watchdogCanceling: boolean;
+  activeToolIds: Set<string>; anonToolSeq: number;
   stopped: boolean; disabledReason: string | null; configurationRecovery: Promise<void> | null;
   stateStore?: DeliveryStateStore;
   compactionBreaker?: PiCompactionBreaker;
@@ -189,6 +191,8 @@ const MAX_DELIVERIES = 2048;
 const DEFAULT_SESSION_INIT_TIMEOUT_MS = 60_000;
 const DEFAULT_TURN_IDLE_TIMEOUT_MS = 180_000;
 const DEFAULT_TOOL_IDLE_TIMEOUT_MS = 900_000;
+const DEFAULT_LIVENESS_PROBE_TIMEOUT_MS = 5_000;
+const DEFAULT_WATCHDOG_CANCEL_GRACE_MS = 3_000;
 
 function parsePositiveTimeoutMs(explicit: number | undefined, envValue: string | undefined, fallback: number): number {
   if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return Math.floor(explicit);
@@ -197,6 +201,43 @@ function parsePositiveTimeoutMs(explicit: number | undefined, envValue: string |
     if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
   }
   return fallback;
+}
+
+function parseNonNegativeTimeoutMs(explicit: number | undefined, envValue: string | undefined, fallback: number): number {
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit >= 0) return Math.floor(explicit);
+  if (typeof envValue === "string" && envValue.trim()) {
+    const parsed = Number(envValue.trim());
+    if (Number.isFinite(parsed) && parsed >= 0) return Math.floor(parsed);
+  }
+  return fallback;
+}
+
+async function runLivenessProbe(
+  session: RuntimeSession,
+  context: RuntimeLivenessProbeContext,
+  timeoutMs: number,
+): Promise<RuntimeLivenessProbe> {
+  if (!session.probeLiveness) return { status: "unknown" };
+  let timer: NodeJS.Timeout | null = null;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => session.probeLiveness!(context)),
+      new Promise<RuntimeLivenessProbe>((resolve) => {
+        timer = setTimeout(() => resolve({
+          status: "stalled",
+          detail: `liveness probe timed out after ${timeoutMs}ms`,
+        }), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } catch (error) {
+    return {
+      status: "stalled",
+      detail: `liveness probe failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 const now = (): string => new Date().toISOString();
 const isActiveDelivery = (status: DeliveryStatus): boolean => ["pending", "submitting", "accepted"].includes(status);
@@ -442,8 +483,20 @@ export function createRuntimeHost(options: {
   turnEndRetryPolicy?: { baseDelayMs?: number; maxDelayMs?: number; maxAttempts?: number };
   /** Isolated scheduler so persisted turn-end retry deadlines can be tested deterministically. */
   turnEndRetryScheduler?: { now(): number; setTimeout: typeof setTimeout; clearTimeout: typeof clearTimeout };
-  /** Two-state inactivity watchdog covering all runtimes (init stall, model silence, and tool silence). */
-  watchdogPolicy?: { initTimeoutMs?: number; turnIdleTimeoutMs?: number; toolIdleTimeoutMs?: number };
+  /**
+   * Capability-driven supervisor: enforces startup init timeouts for all runtimes,
+   * active RPC liveness leases (with cooperative cancel fallback) for runtimes that
+   * expose `probeLiveness()`, and an opt-in silence ceiling (`maxTurnSilenceMs`).
+   */
+  watchdogPolicy?: {
+    initTimeoutMs?: number;
+    turnIdleTimeoutMs?: number;
+    toolIdleTimeoutMs?: number;
+    probeTimeoutMs?: number;
+    cancelGraceMs?: number;
+    /** Optional hard silence ceiling for turns without definitive liveness; 0 (default) disables blind kills. */
+    maxTurnSilenceMs?: number;
+  };
   compactTimeoutMs?: number;
   telemetry?: TelemetryRuntime;
 }): RuntimeHost {
@@ -457,6 +510,9 @@ export function createRuntimeHost(options: {
     initTimeoutMs: parsePositiveTimeoutMs(options.watchdogPolicy?.initTimeoutMs, process.env.LARKIN_SESSION_INIT_TIMEOUT_MS, DEFAULT_SESSION_INIT_TIMEOUT_MS),
     turnIdleTimeoutMs: parsePositiveTimeoutMs(options.watchdogPolicy?.turnIdleTimeoutMs, process.env.LARKIN_TURN_IDLE_TIMEOUT_MS, DEFAULT_TURN_IDLE_TIMEOUT_MS),
     toolIdleTimeoutMs: parsePositiveTimeoutMs(options.watchdogPolicy?.toolIdleTimeoutMs, process.env.LARKIN_TURN_TOOL_IDLE_TIMEOUT_MS, DEFAULT_TOOL_IDLE_TIMEOUT_MS),
+    probeTimeoutMs: parsePositiveTimeoutMs(options.watchdogPolicy?.probeTimeoutMs, process.env.LARKIN_LIVENESS_PROBE_TIMEOUT_MS, DEFAULT_LIVENESS_PROBE_TIMEOUT_MS),
+    cancelGraceMs: parseNonNegativeTimeoutMs(options.watchdogPolicy?.cancelGraceMs, process.env.LARKIN_WATCHDOG_CANCEL_GRACE_MS, DEFAULT_WATCHDOG_CANCEL_GRACE_MS),
+    maxTurnSilenceMs: parseNonNegativeTimeoutMs(options.watchdogPolicy?.maxTurnSilenceMs, process.env.LARKIN_TURN_MAX_SILENCE_MS, 0),
   };
   const retryPolicy = {
     baseDelayMs: options.retryPolicy?.baseDelayMs ?? 250,
@@ -521,39 +577,112 @@ export function createRuntimeHost(options: {
   };
 
   const clearWatchdog = (agent: ManagedAgent): void => {
+    agent.watchdogEpoch += 1;
+    agent.watchdogCanceling = false;
     if (agent.watchdogTimer) {
       clearTimeout(agent.watchdogTimer);
       agent.watchdogTimer = null;
     }
   };
 
-  const armWatchdog = (agent: ManagedAgent, session: RuntimeSession, kind: "init" | "turn"): void => {
+  const forceRecoverStalledSession = (agent: ManagedAgent, session: RuntimeSession, reason: string): void => {
+    log("runtime watchdog triggered", agent.config.agentId, reason);
+    const wasInTurn = agent.turnInProgress || agent.busy;
+    agent.activeToolIds.clear();
+    if (wasInTurn) {
+      agent.turnInProgress = false;
+      agent.busy = false;
+      emit({ type: "runtime", agentId: agent.config.agentId, event: { type: "error", message: reason } });
+      emit({ type: "activity", agentId: agent.config.agentId, activity: "idle", activityKind: "idle", detailKind: "turn_ended" });
+      agent.stateStore?.clearCurrentInboxSource?.();
+      finalizeReminderContexts(agent, reason);
+    }
+    replaceSession(agent, session, reason);
+  };
+
+  const recoverStalledTurn = (agent: ManagedAgent, session: RuntimeSession, generation: number, reason: string): void => {
+    if (agent.adapter.capabilities.cancel === true && watchdogPolicy.cancelGraceMs > 0) {
+      log("runtime watchdog requesting cooperative cancel", agent.config.agentId, reason);
+      agent.watchdogCanceling = true;
+      const cancelEpoch = agent.watchdogEpoch;
+      void session.cancel(reason).catch(() => {});
+      agent.watchdogTimer = setTimeout(() => {
+        agent.watchdogTimer = null;
+        if (agent.stopped || agent.session !== session || agent.generation !== generation || agent.watchdogEpoch !== cancelEpoch) return;
+        agent.watchdogCanceling = false;
+        forceRecoverStalledSession(agent, session, reason);
+      }, watchdogPolicy.cancelGraceMs);
+      agent.watchdogTimer.unref?.();
+      return;
+    }
+    forceRecoverStalledSession(agent, session, reason);
+  };
+
+  const armWatchdog = (agent: ManagedAgent, session: RuntimeSession, kind: "init" | "turn", resetProgress = true): void => {
+    if (agent.watchdogCanceling && kind === "turn") return;
     clearWatchdog(agent);
     if (agent.stopped || agent.session !== session) return;
+    if (resetProgress || !agent.watchdogLastProgressAt) agent.watchdogLastProgressAt = Date.now();
     const waitingForTool = kind === "turn" && agent.activeToolIds.size > 0;
+    const hasProbe = kind === "turn" && typeof session.probeLiveness === "function";
+    if (kind === "turn" && !hasProbe && watchdogPolicy.maxTurnSilenceMs <= 0) return;
     const timeoutMs = kind === "init"
       ? watchdogPolicy.initTimeoutMs
-      : (waitingForTool ? watchdogPolicy.toolIdleTimeoutMs : watchdogPolicy.turnIdleTimeoutMs);
+      : !hasProbe
+        ? watchdogPolicy.maxTurnSilenceMs
+        : (waitingForTool ? watchdogPolicy.toolIdleTimeoutMs : watchdogPolicy.turnIdleTimeoutMs);
     const generation = agent.generation;
+    const epoch = agent.watchdogEpoch;
     agent.watchdogTimer = setTimeout(() => {
       agent.watchdogTimer = null;
-      if (agent.stopped || agent.session !== session || agent.generation !== generation) return;
-      const phase = kind === "init"
-        ? "waiting for session initialization"
-        : (waitingForTool ? "waiting for tool completion" : "waiting for model response");
-      const reason = `${agent.adapter.id} runtime stalled after ${timeoutMs}ms (${phase})`;
-      log("runtime watchdog triggered", agent.config.agentId, reason);
-      const wasInTurn = agent.turnInProgress || agent.busy;
-      agent.activeToolIds.clear();
-      if (wasInTurn) {
-        agent.turnInProgress = false;
-        agent.busy = false;
-        emit({ type: "runtime", agentId: agent.config.agentId, event: { type: "error", message: reason } });
-        emit({ type: "activity", agentId: agent.config.agentId, activity: "idle", activityKind: "idle", detailKind: "turn_ended" });
-        agent.stateStore?.clearCurrentInboxSource?.();
-        finalizeReminderContexts(agent, reason);
+      if (agent.stopped || agent.session !== session || agent.generation !== generation || agent.watchdogEpoch !== epoch) return;
+      if (kind === "init") {
+        forceRecoverStalledSession(agent, session, `${agent.adapter.id} runtime stalled after ${timeoutMs}ms (waiting for session initialization)`);
+        return;
       }
-      replaceSession(agent, session, reason);
+      const phase = waitingForTool ? "waiting for tool completion" : "waiting for model response";
+      if (!hasProbe) {
+        recoverStalledTurn(agent, session, generation, `${agent.adapter.id} runtime stalled after ${timeoutMs}ms (${phase})`);
+        return;
+      }
+      void (async () => {
+        const silentMs = Math.max(0, Date.now() - agent.watchdogLastProgressAt);
+        const probe = await runLivenessProbe(session, {
+          waitingForTool,
+          silentMs,
+          turnIdleTimeoutMs: watchdogPolicy.turnIdleTimeoutMs,
+          toolIdleTimeoutMs: watchdogPolicy.toolIdleTimeoutMs,
+        }, watchdogPolicy.probeTimeoutMs);
+        if (agent.stopped || agent.session !== session || agent.generation !== generation || agent.watchdogEpoch !== epoch) return;
+        const maxCeiling = watchdogPolicy.maxTurnSilenceMs;
+        if (probe.status === "alive") {
+          if (maxCeiling > 0 && silentMs >= maxCeiling) {
+            recoverStalledTurn(agent, session, generation, `${agent.adapter.id} runtime exceeded max silence ${maxCeiling}ms (${phase})`);
+            return;
+          }
+          log("runtime liveness probe alive; renewing lease", agent.config.agentId,
+            probe.detail ? `${agent.adapter.id}: ${probe.detail}` : agent.adapter.id);
+          armWatchdog(agent, session, "turn", false);
+          return;
+        }
+        if (probe.status === "unknown") {
+          if (maxCeiling <= 0) return;
+          const remaining = maxCeiling - silentMs;
+          if (remaining > 0) {
+            agent.watchdogTimer = setTimeout(() => {
+              agent.watchdogTimer = null;
+              if (agent.stopped || agent.session !== session || agent.generation !== generation || agent.watchdogEpoch !== epoch) return;
+              recoverStalledTurn(agent, session, generation, `${agent.adapter.id} runtime stalled after ${maxCeiling}ms (${phase})`);
+            }, remaining);
+            agent.watchdogTimer.unref?.();
+            return;
+          }
+          recoverStalledTurn(agent, session, generation, `${agent.adapter.id} runtime stalled after ${maxCeiling}ms (${phase})`);
+          return;
+        }
+        const reason = `${agent.adapter.id} runtime stalled after ${timeoutMs}ms (${phase})${probe.detail ? `; ${probe.detail}` : ""}`;
+        recoverStalledTurn(agent, session, generation, reason);
+      })();
     }, timeoutMs);
     agent.watchdogTimer.unref?.();
   };
@@ -1728,7 +1857,8 @@ export function createRuntimeHost(options: {
             ...previous, config, adapter, session, launchId: crypto.randomUUID(), busy: false, submitting: false,
             starting: null, retryAfterSubmit: false, generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null,
             recreateAttempts: 0, stabilityTimer: null, recreateReason: null,
-            watchdogTimer: null, activeToolIds: new Set(), anonToolSeq: 0, stopped: false,
+            watchdogTimer: null, watchdogEpoch: 0, watchdogLastProgressAt: 0, watchdogCanceling: false,
+            activeToolIds: new Set(), anonToolSeq: 0, stopped: false,
             disabledReason: null, configurationRecovery: null,
             authFailureActive: scoped && previous.authFailureActive,
             authFailureKind: scoped ? previous.authFailureKind : null,
@@ -2049,7 +2179,8 @@ export function createRuntimeHost(options: {
           records: new Map(persisted.records.map((record) => [record.deliveryId, record])),
           byMessage: new Map(persisted.records.map((record) => [record.messageId, record.deliveryId])),
           generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null, recreateAttempts: 0,
-          stabilityTimer: null, recreateReason: null, watchdogTimer: null, activeToolIds: new Set(), anonToolSeq: 0,
+          stabilityTimer: null, recreateReason: null, watchdogTimer: null, watchdogEpoch: 0, watchdogLastProgressAt: 0,
+          watchdogCanceling: false, activeToolIds: new Set(), anonToolSeq: 0,
           stopped: false, disabledReason: null,
           configurationRecovery: null, stateStore,
           compactionBreaker: config.runtime === "pi" && stateStore

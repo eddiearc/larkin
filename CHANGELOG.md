@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35
+
+Migrated the `antigravity` runtime adapter from `agy --input-format stream-json` to native ACP (`agy acp --dangerously-skip-permissions`), unifying it with `cursor` on a shared `AcpSession`. Antigravity now supports `busyInput: "direct"` mid-turn steering (so follow-up Feishu messages sent while an Agent is mid-task are injected immediately without interrupting running tools and switch cleanly to a continuation card), native standing-prompt injection via `_meta.antigravity.systemPrompt.append` (removing `.agents/rules/larkin-standing-prompt*.md` workspace files), fast `session/resume` without history replay, live model/effort updates via `session/set_model`, and `getContextUsage()` via ACP `usage_update`.
+
 ## 0.5.34
 
 Upgraded `RuntimeHost` from passive silence-based turn kills to a capability-driven lease supervisor with optional active liveness probing (`RuntimeSession.probeLiveness()`) and cooperative cancel before forced replacement. Startup initialization stalls (`LARKIN_SESSION_INIT_TIMEOUT_MS`, 60s) remain guarded across all runtimes. Runtimes with official read-only control-plane RPCs—`pi` (`get_state`) and `codex` (`thread/read`)—actively renew leases while streaming, compacting, or running subagents, and recover on confirmed stalls (idle/error state or unresponsive RPC) by attempting `cancel()` first (`LARKIN_WATCHDOG_CANCEL_GRACE_MS`, 3s) before replacing the session. One-way streaming runtimes without a query RPC (`antigravity`, `claude`, `cursor`) are no longer blindly killed at 180s during healthy silent work such as asynchronous subagents or long model thinking, while still supporting an explicit opt-in ceiling via `LARKIN_TURN_MAX_SILENCE_MS`.

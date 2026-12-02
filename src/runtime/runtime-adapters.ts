@@ -10,6 +10,7 @@ import type {
   RuntimeId,
   RuntimeInput,
   RuntimeInputResult,
+  RuntimeLivenessProbe,
   RuntimeSession,
   RuntimeSessionCreate,
   RuntimeTurnSettings,
@@ -275,14 +276,21 @@ class CodexSession extends EventSession {
   private turnOverrides: Record<string, unknown> = {};
   private readonly pending = new Map<number, { method: string; inputId?: string; turnId?: string;
     resolve?: (result: RuntimeInputResult) => void }>();
+  private readonly rawPending = new Map<number, (message: Record<string, any>) => void>();
 
   constructor(private readonly process: ProcessLike, private readonly config: RuntimeSessionCreate) {
     super();
     this.settings = { model: config.model, reasoningEffort: config.reasoningEffort, fastMode: config.fastMode };
     attachLines(process.stdout, (message) => this.onMessage(message));
     attachLines(process.stderr, (message) => this.onMessage(message));
-    process.once("exit", (code, signal) => this.emit({ type: "closed", code, signal }));
-    process.once("error", (error) => this.emit({ type: "error", message: `Codex process failed: ${error.message}` }));
+    process.once("exit", (code, signal) => {
+      this.failRawPending("Codex process exited");
+      this.emit({ type: "closed", code, signal });
+    });
+    process.once("error", (error) => {
+      this.failRawPending(error.message);
+      this.emit({ type: "error", message: `Codex process failed: ${error.message}` });
+    });
     this.request("initialize", { clientInfo: { name: "larkin-runtime", version: "1.0.0" }, capabilities: { experimentalApi: true } });
   }
 
@@ -316,7 +324,53 @@ class CodexSession extends EventSession {
     if (this.threadId && this.activeTurnId) this.request("turn/interrupt", { threadId: this.threadId, turnId: this.activeTurnId });
   }
 
-  async close(_reason: string): Promise<void> { terminateChildProcess(this.process); }
+  async probeLiveness(): Promise<RuntimeLivenessProbe> {
+    if (!this.threadId) return { status: "unknown" };
+    const id = ++this.requestId;
+    const response = await new Promise<Record<string, any> | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.rawPending.delete(id);
+        resolve(null);
+      }, 4_500);
+      timer.unref?.();
+      this.rawPending.set(id, (message) => {
+        clearTimeout(timer);
+        resolve(message);
+      });
+      void writeLine(this.process.stdin, {
+        jsonrpc: "2.0",
+        id,
+        method: "thread/read",
+        params: { threadId: this.threadId, includeTurns: false },
+      }, `probe:${id}`).then((result) => {
+        if (result.status !== "accepted") {
+          clearTimeout(timer);
+          this.rawPending.delete(id);
+          resolve({ error: { message: result.reason } });
+        }
+      });
+    });
+    if (!response) return { status: "stalled", detail: "Codex thread/read probe timed out" };
+    if (response.error) return { status: "unknown" };
+    const statusType = String(response.result?.thread?.status?.type || "");
+    if (statusType === "active") return { status: "alive", detail: "Codex thread status=active" };
+    if (statusType === "idle" || statusType === "notLoaded" || statusType === "systemError") {
+      return { status: "stalled", detail: `Codex thread status=${statusType}` };
+    }
+    return { status: "unknown" };
+  }
+
+  async close(_reason: string): Promise<void> {
+    this.failRawPending("Codex session closed");
+    terminateChildProcess(this.process);
+  }
+
+  private failRawPending(message: string): void {
+    for (const [id, resolve] of this.rawPending) {
+      this.rawPending.delete(id);
+      resolve({ error: { message } });
+    }
+  }
 
   private request(method: string, params: unknown, inputId?: string): number {
     const id = ++this.requestId;
@@ -342,6 +396,12 @@ class CodexSession extends EventSession {
   }
 
   private onMessage(message: Record<string, any>): void {
+    if (message.id != null && this.rawPending.has(Number(message.id))) {
+      const resolve = this.rawPending.get(Number(message.id))!;
+      this.rawPending.delete(Number(message.id));
+      resolve(message);
+      return;
+    }
     if (message.id != null && typeof message.method === "string" && !Object.hasOwn(message, "result") && !Object.hasOwn(message, "error")) {
       void writeLine(this.process.stdin, {
         jsonrpc: "2.0",
@@ -1211,6 +1271,24 @@ class PiSession extends EventSession {
   async prompt(input: RuntimeInput): Promise<RuntimeInputResult> { return this.enqueue(input, () => this.sdk.prompt(input.text)); }
   async busyInput(input: RuntimeInput): Promise<RuntimeInputResult> { return this.enqueue(input, () => this.sdk.steer(input.text)); }
   async cancel(_reason: string): Promise<void> { await this.sdk.abort(); }
+  async probeLiveness(): Promise<RuntimeLivenessProbe> {
+    if (!this.sdk.getState) return { status: "unknown" };
+    const state = await this.sdk.getState();
+    if (state?.isCompacting === true) return { status: "alive", detail: "Pi session is compacting" };
+    const pendingCount = typeof state?.pendingMessageCount === "number" ? state.pendingMessageCount : 0;
+    if (state?.isStreaming === true || pendingCount > 0) {
+      return {
+        status: "alive",
+        detail: state?.isStreaming === true
+          ? "Pi get_state reports isStreaming=true"
+          : `Pi get_state reports pendingMessageCount=${pendingCount}`,
+      };
+    }
+    if (state?.isStreaming === false) {
+      return { status: "stalled", detail: "Pi get_state reports isStreaming=false while turn is active" };
+    }
+    return { status: "unknown" };
+  }
   async compact(customInstructions?: string): Promise<unknown> {
     if (!this.sdk.compact) throw new Error("Pi compact RPC is unavailable");
     await this.sdk.validatePolicy?.();

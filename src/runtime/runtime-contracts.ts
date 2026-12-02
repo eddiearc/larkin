@@ -84,6 +84,18 @@ export interface RuntimeSessionCreate {
 
 export type RuntimeTurnSettings = Pick<RuntimeSessionCreate, "model" | "reasoningEffort" | "fastMode">;
 
+export interface RuntimeLivenessProbeContext {
+  readonly waitingForTool: boolean;
+  readonly silentMs: number;
+  readonly turnIdleTimeoutMs: number;
+  readonly toolIdleTimeoutMs: number;
+}
+
+export interface RuntimeLivenessProbe {
+  readonly status: "alive" | "stalled" | "unknown";
+  readonly detail?: string;
+}
+
 export interface RuntimeSession {
   readonly sessionId: string | null;
   /** On-disk archive of this session when the Runtime exposes one (Pi jsonl). */
@@ -93,6 +105,7 @@ export interface RuntimeSession {
   prompt(input: RuntimeInput): Promise<RuntimeInputResult>;
   busyInput(input: RuntimeInput): Promise<RuntimeInputResult>;
   cancel(reason: string): Promise<void>;
+  probeLiveness?(context: RuntimeLivenessProbeContext): Promise<RuntimeLivenessProbe>;
   compact?(customInstructions?: string): Promise<unknown>;
   getContextUsage?(): Promise<{ tokens: number; contextWindow: number } | null>;
   updateSettings?(settings: RuntimeTurnSettings): boolean;

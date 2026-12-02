@@ -2617,17 +2617,25 @@ test("RuntimeHost persists the depth-1 previous archive across reset and start()
   }
 });
 
-test("RuntimeHost watchdog recovers a stalled turn, clears idle/error signals, and redelivers unconsumed work", async () => {
+test("RuntimeHost watchdog renews lease while probeLiveness reports alive, recovers when stalled, and redelivers unconsumed work", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-watchdog-turn-"));
   const agentId = "cli_watchdogTurnA1";
   const store = createAgentStateStore(root, agentId);
   const sessions = [];
+  let probeStatus = "alive";
+  const probeCalls = [];
   const adapter = {
-    id: "antigravity",
+    id: "codex",
     capabilities: {},
     async createSession() {
       const session = new FakeSession();
-      session.sessionId = `conv-${sessions.length + 1}`;
+      session.sessionId = `thread-${sessions.length + 1}`;
+      session.probeLiveness = async (context) => {
+        probeCalls.push({ sessionId: session.sessionId, status: probeStatus, waitingForTool: context.waitingForTool });
+        return probeStatus === "alive"
+          ? { status: "alive", detail: "Codex thread status=active" }
+          : { status: "stalled", detail: "Codex thread status=idle" };
+      };
       sessions.push(session);
       return session;
     },
@@ -2642,7 +2650,7 @@ test("RuntimeHost watchdog recovers a stalled turn, clears idle/error signals, a
   });
   host.subscribe((event) => events.push(event));
   try {
-    await host.start([{ agentId, name: "watchdog", runtime: "antigravity", model: "model", workspaceDir: "/tmp", stateDir: root }]);
+    await host.start([{ agentId, name: "watchdog", runtime: "codex", model: "model", workspaceDir: "/tmp", stateDir: root }]);
     const envelope = {
       message_id: "om_stalled_1",
       target: "chat:oc_watchdog",
@@ -2655,17 +2663,148 @@ test("RuntimeHost watchdog recovers a stalled turn, clears idle/error signals, a
     assert.equal(receipt.status, "accepted");
     sessions[0].emit({ type: "turn-start" });
 
-    // Wait for watchdog to detect the silent stall and spin up replacement session[1].
+    // Lease must renew repeatedly while probeLiveness reports alive (well past turnIdleTimeoutMs).
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.ok(probeCalls.length >= 2, `expected repeated lease renewals, got ${probeCalls.length}`);
+    assert.equal(sessions[0].closes.length, 0, "alive session must never be killed on stdout silence");
+
+    // Once probe reports stalled, watchdog recovers and redelivers to replacement session[1].
+    probeStatus = "stalled";
     const deadline = Date.now() + 5_000;
     while ((sessions.length < 2 || sessions[1].prompts.length < 1) && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
     assert.equal(sessions[0].closes.length, 1, "stalled session must be closed");
-    assert.match(sessions[0].closes[0], /waiting for model response/);
+    assert.match(sessions[0].closes[0], /waiting for model response\); Codex thread status=idle/);
     assert.equal(sessions.length, 2, "watchdog must trigger session replacement");
     assert.equal(sessions[1].prompts.length, 1, "unconsumed delivery must be redelivered to replacement session");
-    assert.equal(events.some((e) => e.type === "runtime" && e.event.type === "error" && /waiting for model response/.test(e.event.message)), true);
+    assert.equal(events.some((e) => e.type === "runtime" && e.event.type === "error" && /Codex thread status=idle/.test(e.event.message)), true);
     assert.equal(events.some((e) => e.type === "activity" && e.activity === "idle" && e.detailKind === "turn_ended"), true);
+  } finally {
+    await host.shutdown("done");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("RuntimeHost watchdog never blindly kills streaming sessions without probeLiveness unless maxTurnSilenceMs is opted in", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-watchdog-stream-"));
+  const agentId = "cli_watchdogStreamA1";
+  const store = createAgentStateStore(root, agentId);
+  const sessions = [];
+  const adapter = {
+    id: "antigravity",
+    capabilities: { cancel: true },
+    async createSession() {
+      const session = new FakeSession();
+      session.sessionId = `conv-${sessions.length + 1}`;
+      sessions.push(session);
+      return session;
+    },
+  };
+  const host = createRuntimeHost({
+    adapterFor: () => adapter,
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    retryPolicy: { baseDelayMs: 10, maxDelayMs: 20, maxAttempts: 3 },
+    watchdogPolicy: { initTimeoutMs: 60, turnIdleTimeoutMs: 40, toolIdleTimeoutMs: 120 },
+  });
+  try {
+    await host.start([{ agentId, name: "stream", runtime: "antigravity", model: "model", workspaceDir: "/tmp", stateDir: root }]);
+    const envelope = {
+      message_id: "om_subagent_wait_1",
+      target: "chat:oc_stream",
+      chat_id: "oc_stream",
+      thread_id: null,
+      content: "run subagent",
+    };
+    store.appendCanonicalInboxOnce(envelope);
+    await host.deliver(agentId, envelope);
+    sessions[0].emit({ type: "turn-start" });
+    sessions[0].emit({ type: "activity", activity: "tool", name: "invoke_subagent", toolId: "step-1" });
+    sessions[0].emit({ type: "tool-result", name: "invoke_subagent", toolId: "step-1", ok: true });
+
+    // Sleep well past both turnIdleTimeoutMs (40ms) and toolIdleTimeoutMs (120ms):
+    // without probeLiveness or an explicit maxTurnSilenceMs ceiling, healthy silent turns must not be killed.
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(sessions[0].closes.length, 0, "streaming session without probeLiveness must not be killed on stdout silence");
+    assert.equal(sessions[0].cancels.length, 0);
+    sessions[0].emit({ type: "text-delta", text: "subagent finished" });
+    sessions[0].emit({ type: "turn-end", sessionId: "conv-1" });
+    assert.equal(sessions.length, 1);
+  } finally {
+    await host.shutdown("done");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("RuntimeHost watchdog attempts cooperative cancel before replacing a stalled session", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-watchdog-cancel-"));
+  const agentId = "cli_watchdogCancelA1";
+  const store = createAgentStateStore(root, agentId);
+  const sessions = [];
+  let respondToCancel = true;
+  const adapter = {
+    id: "pi",
+    capabilities: { cancel: true },
+    async createSession() {
+      const session = new FakeSession();
+      session.sessionId = `pi-${sessions.length + 1}`;
+      session.probeLiveness = async () => ({ status: "stalled", detail: "Pi get_state reports isStreaming=false" });
+      session.cancel = async (reason) => {
+        session.cancels.push(reason);
+        if (respondToCancel) {
+          setTimeout(() => session.emit({ type: "turn-end", sessionId: session.sessionId }), 15);
+        }
+      };
+      sessions.push(session);
+      return session;
+    },
+  };
+  const host = createRuntimeHost({
+    adapterFor: () => adapter,
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    retryPolicy: { baseDelayMs: 10, maxDelayMs: 20, maxAttempts: 3 },
+    watchdogPolicy: { initTimeoutMs: 60, turnIdleTimeoutMs: 40, toolIdleTimeoutMs: 160, cancelGraceMs: 80 },
+  });
+  try {
+    await host.start([{ agentId, name: "cancel", runtime: "pi", model: "model", workspaceDir: "/tmp", stateDir: root }]);
+    const first = {
+      message_id: "om_cancel_1",
+      target: "chat:oc_cancel",
+      chat_id: "oc_cancel",
+      thread_id: null,
+      content: "turn 1",
+    };
+    store.appendCanonicalInboxOnce(first);
+    await host.deliver(agentId, first);
+    sessions[0].emit({ type: "turn-start" });
+
+    // Cooperative cancel succeeds within grace -> warm session stays alive without replacement.
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    assert.equal(sessions[0].cancels.length, 1, "watchdog must try cooperative cancel first");
+    assert.equal(sessions[0].closes.length, 0, "warm session must not be replaced when cancel cleanly ends the turn");
+    assert.equal(sessions.length, 1);
+
+    // If cancel does NOT end the turn within grace, watchdog escalates to hard replacement.
+    respondToCancel = false;
+    const second = {
+      message_id: "om_cancel_2",
+      target: "chat:oc_cancel",
+      chat_id: "oc_cancel",
+      thread_id: null,
+      content: "turn 2",
+    };
+    store.appendCanonicalInboxOnce(second);
+    await host.deliver(agentId, second);
+    sessions[0].emit({ type: "turn-start" });
+    const deadline = Date.now() + 5_000;
+    while (sessions.length < 2 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(sessions[0].cancels.length, 2);
+    assert.equal(sessions[0].closes.length, 1, "unresponsive cancel must escalate to session replacement");
+    assert.equal(sessions.length, 2);
   } finally {
     await host.shutdown("done");
     fs.rmSync(root, { recursive: true, force: true });
@@ -2683,6 +2822,7 @@ test("RuntimeHost watchdog extends timeout while a tool is active and resets on 
     async createSession() {
       const session = new FakeSession();
       session.sessionId = `thread-${sessions.length + 1}`;
+      session.probeLiveness = async () => ({ status: "stalled", detail: "probe stalled" });
       sessions.push(session);
       return session;
     },
@@ -2722,7 +2862,7 @@ test("RuntimeHost watchdog extends timeout while a tool is active and resets on 
     assert.equal(sessions[0].closes.length, 0, "progress resets watchdog and turn-end disarms it");
     assert.equal(sessions.length, 1);
 
-    // A tool that genuinely hangs past toolIdleTimeoutMs is still recovered.
+    // A tool that genuinely hangs past toolIdleTimeoutMs is still recovered when probe confirms stall.
     const hungEnvelope = {
       message_id: "om_hung_tool_2",
       target: "chat:oc_tool",

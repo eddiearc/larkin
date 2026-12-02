@@ -1945,3 +1945,64 @@ test("Codex, Claude and Pi emit ordered text-delta events with block boundaries 
     type: "activity", activity: "tool", name: "bash", text: '{"command":"ls -la"}', toolId: "pt1",
   });
 });
+
+test("Codex probeLiveness classifies active, idle, systemError, and unsupported thread/read responses without fatal session errors", async () => {
+  const { child, session, events } = await startedCodexTurn();
+
+  const respondNextProbe = (payload) => {
+    const request = child.writes.at(-1);
+    assert.equal(request.method, "thread/read");
+    assert.deepEqual(request.params, { threadId: "thread-owned", includeTurns: false });
+    child.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: request.id, ...payload })}\n`);
+  };
+
+  const activeProbe = session.probeLiveness();
+  await new Promise((resolve) => setImmediate(resolve));
+  respondNextProbe({ result: { thread: { id: "thread-owned", status: { type: "active", activeFlags: [] } } } });
+  assert.deepEqual(await activeProbe, { status: "alive", detail: "Codex thread status=active" });
+
+  const idleProbe = session.probeLiveness();
+  await new Promise((resolve) => setImmediate(resolve));
+  respondNextProbe({ result: { thread: { id: "thread-owned", status: { type: "idle" } } } });
+  assert.deepEqual(await idleProbe, { status: "stalled", detail: "Codex thread status=idle" });
+
+  const errorProbe = session.probeLiveness();
+  await new Promise((resolve) => setImmediate(resolve));
+  respondNextProbe({ result: { thread: { id: "thread-owned", status: { type: "systemError" } } } });
+  assert.deepEqual(await errorProbe, { status: "stalled", detail: "Codex thread status=systemError" });
+
+  const unsupportedProbe = session.probeLiveness();
+  await new Promise((resolve) => setImmediate(resolve));
+  respondNextProbe({ error: { code: -32601, message: "Method not found" } });
+  assert.deepEqual(await unsupportedProbe, { status: "unknown" });
+  assert.equal(events.some((event) => event.type === "error"), false, "unsupported thread/read must never emit a fatal session error");
+});
+
+test("Pi probeLiveness classifies streaming, compacting, pending, idle, and omitted get_state responses", async () => {
+  let state = { isStreaming: true, isCompacting: false, pendingMessageCount: 0 };
+  const pi = await createNativeRuntimeAdapter("pi", {
+    createPiSession: async () => ({
+      sessionId: "pi-probe",
+      prompt() {},
+      steer() {},
+      abort() {},
+      getState: async () => state,
+      subscribe: () => () => {},
+    }),
+    env: { LARKIN_PI_DISTRIBUTION: "builtin" },
+  }).createSession(create());
+
+  assert.deepEqual(await pi.probeLiveness(), { status: "alive", detail: "Pi get_state reports isStreaming=true" });
+
+  state = { isStreaming: false, isCompacting: true, pendingMessageCount: 0 };
+  assert.deepEqual(await pi.probeLiveness(), { status: "alive", detail: "Pi session is compacting" });
+
+  state = { isStreaming: false, isCompacting: false, pendingMessageCount: 2 };
+  assert.deepEqual(await pi.probeLiveness(), { status: "alive", detail: "Pi get_state reports pendingMessageCount=2" });
+
+  state = { isStreaming: false, isCompacting: false, pendingMessageCount: 0 };
+  assert.deepEqual(await pi.probeLiveness(), { status: "stalled", detail: "Pi get_state reports isStreaming=false while turn is active" });
+
+  state = { sessionId: "pi-probe" };
+  assert.deepEqual(await pi.probeLiveness(), { status: "unknown" });
+});

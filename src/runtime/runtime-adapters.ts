@@ -727,41 +727,87 @@ class ClaudeSession extends EventSession {
 }
 
 type AcpPending =
-  | { kind: "initialize" | "session/new" | "session/load" }
+  | { kind: "initialize" | "session/new" | "session/resume" | "session/load" }
+  | { kind: "session/set_model"; sessionId: string; modelId: string; liveUpdate?: boolean }
   | { kind: "prompt"; inputId: string };
 
-function cursorToolInput(update: Record<string, any>): string {
-  const raw = update.rawInput;
+interface AcpSessionOptions {
+  readonly runtime: "cursor" | "antigravity";
+  readonly label: string;
+  readonly resolveModelId?: (settings: RuntimeTurnSettings) => string | undefined;
+  readonly sessionMeta?: (standingPrompt: string) => Record<string, unknown> | undefined;
+}
+
+function acpToolInput(update: Record<string, any>): string {
+  const raw = update.rawInput ?? update.args;
+  if (typeof raw?.CommandLine === "string") return raw.CommandLine;
   if (typeof raw?.command === "string") return raw.command;
   if (raw && typeof raw === "object" && Object.keys(raw).length) return toolInputText(raw);
   return typeof update.title === "string" ? update.title : "";
 }
 
-class CursorAcpSession extends EventSession {
+export function resolveAntigravityModelId(model: string | undefined, reasoningEffort: string | null | undefined): string | undefined {
+  const pinned = configuredModel(model);
+  if (!pinned) return undefined;
+  const effort = reasoningEffort?.trim() || undefined;
+  return effort && /-(?:low|medium|high|xhigh|max)$/.test(pinned)
+    ? pinned.replace(/-(?:low|medium|high|xhigh|max)$/, `-${effort}`)
+    : pinned;
+}
+
+class AcpSession extends EventSession {
   private requestId = 0;
   private currentSessionId: string | null = null;
+  private effectiveModelValue: string | null = null;
+  private resumeSupported = false;
   private loadSupported = false;
   private inTurn = false;
   private latestPrompt: number | null = null;
   private readonly superseded = new Set<number>();
+  private readonly completedTools = new Set<string>();
   private text = "";
   private thought = "";
+  private contextUsage: { tokens: number; contextWindow: number } | null = null;
+  private settings: RuntimeTurnSettings;
   private readonly pending = new Map<number, AcpPending>();
 
-  constructor(private readonly process: ProcessLike, private readonly config: RuntimeSessionCreate) {
+  constructor(
+    private readonly process: ProcessLike,
+    private readonly config: RuntimeSessionCreate,
+    private readonly options: AcpSessionOptions,
+  ) {
     super();
+    this.settings = { model: config.model, reasoningEffort: config.reasoningEffort, fastMode: config.fastMode };
     attachLines(process.stdout, (message) => this.onMessage(message));
     process.once("exit", (code, signal) => this.emit({ type: "closed", code, signal }));
-    process.once("error", (error) => this.emit({ type: "error", message: `Cursor process failed: ${error.message}` }));
+    process.once("error", (error) => this.emit({ type: "error", message: `${this.options.label} process failed: ${error.message}` }));
     this.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } },
       { kind: "initialize" });
   }
 
   get sessionId(): string | null { return this.currentSessionId; }
+  get effectiveModel(): string | null { return this.effectiveModelValue; }
 
   prompt(input: RuntimeInput): Promise<RuntimeInputResult> { return this.send(input); }
 
   busyInput(input: RuntimeInput): Promise<RuntimeInputResult> { return this.send(input); }
+
+  updateSettings(next: RuntimeTurnSettings): boolean {
+    if (!this.options.resolveModelId || !this.currentSessionId) return false;
+    const nextModel = this.options.resolveModelId(next);
+    if (!nextModel) return false;
+    this.settings = next;
+    if (nextModel !== this.effectiveModelValue) {
+      this.effectiveModelValue = nextModel;
+      this.request("session/set_model", { sessionId: this.currentSessionId, modelId: nextModel },
+        { kind: "session/set_model", sessionId: this.currentSessionId, modelId: nextModel, liveUpdate: true });
+    }
+    return true;
+  }
+
+  async getContextUsage(): Promise<{ tokens: number; contextWindow: number } | null> {
+    return this.contextUsage;
+  }
 
   async cancel(_reason: string): Promise<void> {
     if (this.currentSessionId) void writeLine(this.process.stdin, { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.currentSessionId } }, "cancel");
@@ -770,10 +816,11 @@ class CursorAcpSession extends EventSession {
   async close(_reason: string): Promise<void> { this.process.stdin?.end?.(); terminateChildProcess(this.process); }
 
   private async send(input: RuntimeInput): Promise<RuntimeInputResult> {
-    if (!this.currentSessionId) return { status: "deferred", inputId: input.inputId, reason: "Cursor session is not initialized" };
+    if (!this.currentSessionId) return { status: "deferred", inputId: input.inputId, reason: `${this.options.label} session is not initialized` };
     const started = !this.inTurn;
     if (started) {
       this.inTurn = true;
+      this.completedTools.clear();
       this.emit({ type: "turn-start" });
     }
     const id = ++this.requestId;
@@ -809,6 +856,11 @@ class CursorAcpSession extends EventSession {
     void writeLine(this.process.stdin, { jsonrpc: "2.0", id, ...payload }, `reply:${String(id)}`);
   }
 
+  private sessionMetaParams(): Record<string, unknown> {
+    const meta = this.options.sessionMeta?.(this.config.standingPrompt.content);
+    return meta ? { _meta: meta } : {};
+  }
+
   private onMessage(message: Record<string, any>): void {
     if (message.id != null && typeof message.method === "string") return this.onClientRequest(message);
     if (message.id != null && this.pending.has(Number(message.id))) return this.onResponse(Number(message.id), message);
@@ -830,45 +882,109 @@ class CursorAcpSession extends EventSession {
     this.pending.delete(id);
     const error = message.error ? String(message.error.message || `${pending.kind} failed`) : null;
     if (pending.kind === "initialize") {
-      if (error) return this.emit({ type: "error", message: `Cursor ACP initialize failed: ${error}` });
-      this.loadSupported = message.result?.agentCapabilities?.loadSession === true;
-      if (this.config.resumeSessionId && this.loadSupported) {
-        this.request("session/load", { sessionId: this.config.resumeSessionId, cwd: this.config.workspaceDir, mcpServers: [] }, { kind: "session/load" });
+      if (error) return this.emit({ type: "error", message: `${this.options.label} ACP initialize failed: ${error}` });
+      const caps = message.result?.agentCapabilities;
+      this.resumeSupported = Boolean(caps?.sessionCapabilities?.resume || caps?.session_capabilities?.resume);
+      this.loadSupported = caps?.loadSession === true || caps?.load_session === true
+        || Boolean(caps?.sessionCapabilities?.load || caps?.session_capabilities?.load);
+      if (this.config.resumeSessionId && this.resumeSupported) {
+        this.request("session/resume", {
+          sessionId: this.config.resumeSessionId, cwd: this.config.workspaceDir, mcpServers: [], ...this.sessionMetaParams(),
+        }, { kind: "session/resume" });
+      } else if (this.config.resumeSessionId && this.loadSupported) {
+        this.loadSession();
       } else this.newSession();
       return;
     }
+    if (pending.kind === "session/resume") {
+      if (error) {
+        if (this.loadSupported) return this.loadSession();
+        return this.newSession();
+      }
+      return this.finishSessionSetup(this.config.resumeSessionId!, message.result);
+    }
     if (pending.kind === "session/load") {
       if (error) return this.newSession();
-      return this.adopt(this.config.resumeSessionId!, message.result);
+      return this.finishSessionSetup(this.config.resumeSessionId!, message.result);
     }
     if (pending.kind === "session/new") {
       const sessionId = message.result?.sessionId;
-      if (error || typeof sessionId !== "string") return this.emit({ type: "error", message: `Cursor session could not be created: ${error ?? "no sessionId"}` });
-      return this.adopt(sessionId, message.result);
+      if (error || typeof sessionId !== "string") {
+        return this.emit({ type: "error", message: `${this.options.label} session could not be created: ${error ?? "no sessionId"}` });
+      }
+      return this.finishSessionSetup(sessionId, message.result);
+    }
+    if (pending.kind === "session/set_model") {
+      if (error) {
+        if (/unknown model|invalid model/i.test(error)) this.emit({ type: "configuration-error", message: error });
+        else this.emit({ type: "error", message: `${this.options.label} model selection failed: ${error}` });
+        return;
+      }
+      if (!pending.liveUpdate) this.adopt(pending.sessionId, pending.modelId);
+      return;
     }
     this.superseded.delete(id);
     if (pending.kind !== "prompt" || id !== this.latestPrompt) return;
     this.latestPrompt = null;
     this.superseded.clear();
     this.flush();
-    if (error) this.emit({ type: "input-error", inputId: pending.inputId, retryable: true, message: error });
+    if (error) {
+      const isAuth = /authentication required|not authenticated|unauthorized|login/i.test(error);
+      this.emit({
+        type: "input-error",
+        inputId: pending.inputId,
+        retryable: !isAuth,
+        message: error,
+        ...(isAuth ? { errorCategory: "auth" as const, nextAction: runtimeLoginNextAction(this.options.runtime) } : {}),
+      });
+    }
     this.inTurn = false;
+    this.completedTools.clear();
     this.emit({ type: "turn-end", ...(this.currentSessionId ? { sessionId: this.currentSessionId } : {}) });
   }
 
-  private newSession(): void {
-    this.request("session/new", { cwd: this.config.workspaceDir, mcpServers: [] }, { kind: "session/new" });
+  private loadSession(): void {
+    this.request("session/load", {
+      sessionId: this.config.resumeSessionId, cwd: this.config.workspaceDir, mcpServers: [], ...this.sessionMetaParams(),
+    }, { kind: "session/load" });
   }
 
-  private adopt(sessionId: string, result: Record<string, any> | undefined): void {
+  private newSession(): void {
+    this.request("session/new", {
+      cwd: this.config.workspaceDir, mcpServers: [], ...this.sessionMetaParams(),
+    }, { kind: "session/new" });
+  }
+
+  private finishSessionSetup(sessionId: string, result: Record<string, any> | undefined): void {
+    const currentModel = typeof result?.models?.currentModelId === "string" && result.models.currentModelId
+      ? result.models.currentModelId
+      : undefined;
+    const desiredModel = this.options.resolveModelId?.(this.settings);
+    if (desiredModel && desiredModel !== currentModel) {
+      this.request("session/set_model", { sessionId, modelId: desiredModel },
+        { kind: "session/set_model", sessionId, modelId: desiredModel });
+      return;
+    }
+    this.adopt(sessionId, currentModel);
+  }
+
+  private adopt(sessionId: string, model: string | undefined): void {
     this.currentSessionId = sessionId;
-    const model = result?.models?.currentModelId;
-    this.emit({ type: "session-init", sessionId, ...(typeof model === "string" && model ? { model } : {}) });
+    this.effectiveModelValue = model ?? null;
+    this.emit({ type: "session-init", sessionId, ...(model ? { model } : {}) });
   }
 
   private onUpdate(params: Record<string, any>): void {
-    if (!this.inTurn || params.sessionId !== this.currentSessionId) return;
     const update = params.update ?? {};
+    if (update.sessionUpdate === "usage_update") {
+      const used = Number(update.used);
+      const size = Number(update.size);
+      if (Number.isFinite(used) && used >= 0 && Number.isFinite(size) && size > 0) {
+        this.contextUsage = { tokens: used, contextWindow: size };
+      }
+      return;
+    }
+    if (!this.inTurn || params.sessionId !== this.currentSessionId) return;
     const chunk = typeof update.content?.text === "string" ? update.content.text : "";
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
@@ -884,16 +1000,25 @@ class CursorAcpSession extends EventSession {
         return;
       case "tool_call": {
         this.flush();
-        const input = cursorToolInput(update);
-        this.emit({ type: "activity", activity: "tool", name: String(update.kind || update.title || "tool"),
-          ...(input ? { text: input } : {}), ...(update.toolCallId ? { toolId: String(update.toolCallId) } : {}) });
-        return;
-      }
-      case "tool_call_update":
-        if (update.status === "completed" || update.status === "failed") {
-          this.emit({ type: "tool-result", ok: update.status === "completed", ...(update.toolCallId ? { toolId: String(update.toolCallId) } : {}) });
+        const input = acpToolInput(update);
+        const toolId = update.toolCallId ? String(update.toolCallId) : undefined;
+        const name = String(update.name || update.kind || update.title || "tool");
+        this.emit({ type: "activity", activity: "tool", name,
+          ...(input ? { text: input } : {}), ...(toolId ? { toolId } : {}) });
+        if ((update.status === "completed" || update.status === "failed") && (!toolId || !this.completedTools.has(toolId))) {
+          if (toolId) this.completedTools.add(toolId);
+          this.emit({ type: "tool-result", ok: update.status === "completed", ...(toolId ? { toolId } : {}) });
         }
         return;
+      }
+      case "tool_call_update": {
+        const toolId = update.toolCallId ? String(update.toolCallId) : undefined;
+        if ((update.status === "completed" || update.status === "failed") && (!toolId || !this.completedTools.has(toolId))) {
+          if (toolId) this.completedTools.add(toolId);
+          this.emit({ type: "tool-result", ok: update.status === "completed", ...(toolId ? { toolId } : {}) });
+        }
+        return;
+      }
       default:
         return;
     }
@@ -914,324 +1039,6 @@ class CursorAcpSession extends EventSession {
 
 export function cursorStandingPromptRule(content: string): string {
   return `---\ndescription: Larkin standing prompt\nalwaysApply: true\n---\n${content.endsWith("\n") ? content : `${content}\n`}`;
-}
-
-const ANTIGRAVITY_RULE_MAX_BYTES = 23_500;
-const ANTIGRAVITY_RULE_PREFIX = "larkin-standing-prompt";
-
-export function antigravityStandingPromptRules(content: string): Array<{ fileName: string; content: string }> {
-  const body = content.endsWith("\n") ? content : `${content}\n`;
-  const header = (part: number, total: number): string =>
-    `---\ntrigger: always_on\ndescription: "Larkin standing prompt${total > 1 ? ` (part ${part}/${total})` : ""}"\n---\n`;
-  const single = `${header(1, 1)}${body}`;
-  if (Buffer.byteLength(single, "utf8") <= ANTIGRAVITY_RULE_MAX_BYTES) {
-    return [{ fileName: `${ANTIGRAVITY_RULE_PREFIX}.md`, content: single }];
-  }
-  const reserve = Buffer.byteLength(header(99, 99), "utf8");
-  const chunkLimit = Math.max(1024, ANTIGRAVITY_RULE_MAX_BYTES - reserve);
-  const chunks: string[] = [];
-  let current = "";
-  let currentBytes = 0;
-  const pushChunk = (): void => {
-    if (current) {
-      chunks.push(current.endsWith("\n") ? current : `${current}\n`);
-      current = "";
-      currentBytes = 0;
-    }
-  };
-  for (const rawLine of body.split("\n")) {
-    const line = `${rawLine}\n`;
-    const lineBytes = Buffer.byteLength(line, "utf8");
-    if (lineBytes > chunkLimit) {
-      pushChunk();
-      let remaining = rawLine;
-      while (remaining.length > 0) {
-        let end = remaining.length;
-        while (end > 1 && Buffer.byteLength(`${remaining.slice(0, end)}\n`, "utf8") > chunkLimit) {
-          end = Math.floor(end / 2);
-        }
-        while (end < remaining.length && Buffer.byteLength(`${remaining.slice(0, end + 1)}\n`, "utf8") <= chunkLimit) {
-          end += 1;
-        }
-        chunks.push(`${remaining.slice(0, end)}\n`);
-        remaining = remaining.slice(end);
-      }
-      continue;
-    }
-    if (current && currentBytes + lineBytes > chunkLimit) pushChunk();
-    current += line;
-    currentBytes += lineBytes;
-  }
-  pushChunk();
-  const total = chunks.length;
-  return chunks.map((chunk, index) => ({
-    fileName: index === 0 ? `${ANTIGRAVITY_RULE_PREFIX}.md` : `${ANTIGRAVITY_RULE_PREFIX}-part-${index + 1}.md`,
-    content: `${header(index + 1, total)}${chunk}`,
-  }));
-}
-
-function antigravityToolInput(toolInfo: Record<string, any> | undefined): string {
-  const params = toolInfo?.parameters;
-  if (typeof params?.CommandLine === "string") return params.CommandLine;
-  if (typeof params?.command === "string") return params.command;
-  if (params && typeof params === "object" && Object.keys(params).length) return toolInputText(params);
-  return "";
-}
-
-export function resolveAntigravityModelArgs(model: string | undefined, reasoningEffort: string | null | undefined): string[] {
-  const pinned = configuredModel(model);
-  const effort = reasoningEffort?.trim() || undefined;
-  if (!pinned) return effort ? ["--effort", effort] : [];
-  const resolvedModel = effort && /-(?:low|medium|high|xhigh|max)$/.test(pinned)
-    ? pinned.replace(/-(?:low|medium|high|xhigh|max)$/, `-${effort}`)
-    : pinned;
-  return ["--model", resolvedModel, ...(effort ? ["--effort", effort] : [])];
-}
-
-class AntigravitySession extends EventSession {
-  private currentSessionId: string | null = null;
-  private initialized = false;
-  private busy = false;
-  private closing = false;
-  private exited = false;
-  private closeResolvers: Array<() => void> = [];
-  private closeTimer: NodeJS.Timeout | null = null;
-  private activeInputId: string | undefined;
-  private openTextStepIndex: number | null = null;
-  private stepText = "";
-  private emittedTextInTurn = false;
-  private readonly announcedTools = new Set<string>();
-  private readonly completedTools = new Set<string>();
-  private readonly gated: Array<{ input: RuntimeInput; resolve: (result: RuntimeInputResult) => void }> = [];
-  private stderrTail = "";
-
-  constructor(private readonly process: ProcessLike, private readonly closeGraceMs = 2_000) {
-    super();
-    attachLines(process.stdout, (message) => this.onMessage(message));
-    process.stderr?.on("data", (chunk: unknown) => {
-      const text = String(chunk);
-      this.stderrTail = `${this.stderrTail}${text}`.slice(-4096);
-    });
-    process.once("exit", (code, signal) => {
-      this.exited = true;
-      this.clearCloseTimers();
-      const detail = this.stderrTail.trim();
-      if (this.busy) {
-        this.flushText();
-        const failed = code !== 0 && code !== null;
-        if (!this.closing && (failed || signal)) {
-          const message = detail || `Antigravity process exited (${code ?? signal ?? "unknown"})`;
-          const isAuth = /authentication required|not authenticated|unauthorized|login/i.test(message);
-          this.emit({
-            type: "input-error",
-            ...(this.activeInputId ? { inputId: this.activeInputId } : {}),
-            retryable: !isAuth,
-            willRetry: false,
-            message,
-            ...(isAuth ? { errorCategory: "auth" as const, nextAction: runtimeLoginNextAction("antigravity") } : {}),
-          });
-        }
-        this.busy = false;
-        this.activeInputId = undefined;
-        this.resetTurnState();
-        this.emit({ type: "turn-end", ...(this.currentSessionId ? { sessionId: this.currentSessionId } : {}) });
-      }
-      for (const queued of this.gated.splice(0)) {
-        queued.resolve({ status: "rejected", inputId: queued.input.inputId, retryable: true, reason: detail || "Antigravity process exited" });
-      }
-      this.emit({ type: "closed", code, signal });
-      for (const resolve of this.closeResolvers.splice(0)) resolve();
-    });
-    process.once("error", (error) => {
-      this.exited = true;
-      this.clearCloseTimers();
-      for (const queued of this.gated.splice(0)) {
-        queued.resolve({ status: "rejected", inputId: queued.input.inputId, retryable: true, reason: error.message });
-      }
-      this.emit({ type: "error", message: `Antigravity process failed: ${error.message}` });
-      for (const resolve of this.closeResolvers.splice(0)) resolve();
-    });
-  }
-
-  get sessionId(): string | null { return this.currentSessionId; }
-
-  async prompt(input: RuntimeInput): Promise<RuntimeInputResult> {
-    if (this.closing || this.exited) {
-      return { status: "rejected", inputId: input.inputId, retryable: true, reason: "Antigravity session is closed" };
-    }
-    if (!this.initialized) return { status: "deferred", inputId: input.inputId, reason: "Antigravity session is not initialized" };
-    if (this.busy) return this.busyInput(input);
-    return this.startTurn(input);
-  }
-
-  async busyInput(input: RuntimeInput): Promise<RuntimeInputResult> {
-    if (this.closing || this.exited) {
-      return { status: "rejected", inputId: input.inputId, retryable: true, reason: "Antigravity session is closed" };
-    }
-    if (!this.initialized) return { status: "deferred", inputId: input.inputId, reason: "Antigravity session is not initialized" };
-    if (!this.busy) return this.startTurn(input);
-    return new Promise((resolve) => this.gated.push({ input, resolve }));
-  }
-
-  async cancel(_reason: string): Promise<void> { this.process.kill("SIGINT"); }
-
-  async close(_reason: string): Promise<void> {
-    this.closing = true;
-    for (const queued of this.gated.splice(0)) {
-      queued.resolve({ status: "rejected", inputId: queued.input.inputId, retryable: true, reason: "Antigravity session closed" });
-    }
-    this.process.stdin?.end?.();
-    if (this.exited) return;
-    await new Promise<void>((resolve) => {
-      this.closeResolvers.push(resolve);
-      if (!this.closeTimer) {
-        this.closeTimer = setTimeout(() => {
-          this.closeTimer = null;
-          if (!this.exited) terminateChildProcess(this.process, this.closeGraceMs);
-          for (const done of this.closeResolvers.splice(0)) done();
-        }, this.closeGraceMs);
-        this.closeTimer.unref?.();
-      }
-    });
-  }
-
-  private clearCloseTimers(): void {
-    if (this.closeTimer) {
-      clearTimeout(this.closeTimer);
-      this.closeTimer = null;
-    }
-  }
-
-  private async startTurn(input: RuntimeInput): Promise<RuntimeInputResult> {
-    this.busy = true;
-    this.activeInputId = input.inputId;
-    this.resetTurnState();
-    const result = await writeLine(this.process.stdin, {
-      event: "user",
-      message: { content: textInput(input) },
-    }, input.inputId);
-    if (result.status !== "accepted") {
-      this.busy = false;
-      this.activeInputId = undefined;
-      return result;
-    }
-    this.emit({ type: "turn-start" });
-    return result;
-  }
-
-  private resetTurnState(): void {
-    this.openTextStepIndex = null;
-    this.stepText = "";
-    this.emittedTextInTurn = false;
-    this.announcedTools.clear();
-    this.completedTools.clear();
-  }
-
-  private flushText(): void {
-    if (this.stepText) this.emit({ type: "activity", activity: "text", text: this.stepText });
-    this.stepText = "";
-    this.openTextStepIndex = null;
-  }
-
-  private adoptConversationId(conversationId: unknown, model?: unknown): void {
-    if (typeof conversationId !== "string" || !conversationId) return;
-    if (conversationId === this.currentSessionId) return;
-    this.currentSessionId = conversationId;
-    const modelName = typeof model === "string" && model ? model : undefined;
-    this.emit({ type: "session-init", sessionId: conversationId, ...(modelName ? { model: modelName } : {}) });
-  }
-
-  private onMessage(message: Record<string, any>): void {
-    if (message.event === "init") {
-      this.initialized = true;
-      this.adoptConversationId(message.conversation_id ?? message.init?.conversation_id, message.init?.model);
-      return;
-    }
-    if (message.event === "step_update") {
-      const step = message.step_update ?? {};
-      this.adoptConversationId(step.conversation_id ?? message.conversation_id);
-      const stepType = String(step.step_type || "");
-      const state = String(step.state || "").toUpperCase();
-      if (stepType === "agent_response") {
-        const delta = typeof step.text_delta === "string" ? step.text_delta : "";
-        const stepIndex = typeof step.step_index === "number" ? step.step_index : -1;
-        if (delta) {
-          const newBlock = this.openTextStepIndex !== stepIndex;
-          if (newBlock && this.openTextStepIndex !== null) this.flushText();
-          this.openTextStepIndex = stepIndex;
-          this.stepText += delta;
-          this.emittedTextInTurn = true;
-          this.emit({ type: "text-delta", text: delta, ...(newBlock ? { newBlock: true } : {}) });
-        }
-        if (state === "DONE") this.flushText();
-        return;
-      }
-      if (stepType === "tool") {
-        this.flushText();
-        const toolId = typeof step.step_index === "number" ? `step-${step.step_index}` : undefined;
-        const name = String(step.tool_name || step.tool_info?.name || "tool");
-        const input = antigravityToolInput(step.tool_info);
-        if (!toolId || !this.announcedTools.has(toolId)) {
-          if (toolId) this.announcedTools.add(toolId);
-          this.emit({
-            type: "activity",
-            activity: "tool",
-            name,
-            ...(input ? { text: input } : {}),
-            ...(toolId ? { toolId } : {}),
-          });
-        }
-        if (state === "DONE" && (!toolId || !this.completedTools.has(toolId))) {
-          if (toolId) this.completedTools.add(toolId);
-          this.emit({
-            type: "tool-result",
-            ok: !step.tool_info?.error,
-            name,
-            ...(toolId ? { toolId } : {}),
-          });
-        }
-        return;
-      }
-      if ((stepType === "thinking" || stepType === "thought") && typeof step.text_delta === "string" && step.text_delta) {
-        this.emit({ type: "activity", activity: "thinking", text: step.text_delta });
-      }
-      return;
-    }
-    if (message.event === "result") {
-      const result = message.result ?? {};
-      this.adoptConversationId(result.conversation_id ?? message.conversation_id);
-      this.flushText();
-      const status = String(result.status || "SUCCESS").toUpperCase();
-      if (status === "SUCCESS" && !this.emittedTextInTurn && typeof result.response === "string" && result.response) {
-        this.emit({ type: "text-delta", text: result.response, newBlock: true });
-        this.emit({ type: "activity", activity: "text", text: result.response });
-      }
-      if (status !== "SUCCESS" && !this.closing) {
-        const errorMessage = String(result.error || `Antigravity turn ${status.toLowerCase()}`);
-        if (/invalid model selection|not recognized as a known model/i.test(errorMessage)) {
-          this.emit({ type: "configuration-error", message: errorMessage });
-        } else {
-          const isAuth = /authentication required|not authenticated|unauthorized|login/i.test(errorMessage);
-          const retryable = !isAuth && (status === "INTERRUPTED" || status === "CANCELED"
-            || /timeout|timed? ?out|rate.?limit|\b429\b|\b5\d\d\b|temporar|overload|unavailable|network/i.test(errorMessage));
-          this.emit({
-            type: "input-error",
-            ...(this.activeInputId ? { inputId: this.activeInputId } : {}),
-            retryable,
-            willRetry: false,
-            message: errorMessage,
-            ...(isAuth ? { errorCategory: "auth" as const, nextAction: runtimeLoginNextAction("antigravity") } : {}),
-          });
-        }
-      }
-      this.busy = false;
-      this.activeInputId = undefined;
-      this.resetTurnState();
-      this.emit({ type: "turn-end", ...(this.currentSessionId ? { sessionId: this.currentSessionId } : {}) });
-      const next = this.gated.shift();
-      if (next) void this.startTurn(next.input).then(next.resolve);
-    }
-  }
 }
 
 class PiSession extends EventSession {
@@ -1602,7 +1409,7 @@ const CAPABILITIES: Record<RuntimeId, RuntimeCapabilities> = {
   claude: { standingPrompt: "append", sessionResume: true, busyInput: "gated", cancel: true },
   pi: { standingPrompt: "append", sessionResume: true, busyInput: "boundary", cancel: true },
   cursor: { standingPrompt: "append", sessionResume: true, busyInput: "direct", cancel: true },
-  antigravity: { standingPrompt: "append", sessionResume: true, busyInput: "gated", cancel: true },
+  antigravity: { standingPrompt: "append", sessionResume: true, busyInput: "direct", cancel: true },
 };
 
 function configuredModel(model: string | undefined): string | undefined {
@@ -1991,41 +1798,31 @@ export function createNativeRuntimeAdapter(id: RuntimeId | string, dependencies:
           env: { ...globalThis.process.env, ...dependencies.env, ...input.env, NO_COLOR: "1" },
           stdio: ["pipe", "pipe", "pipe"],
         });
-        return new CursorAcpSession(process, input);
+        return new AcpSession(process, input, { runtime: "cursor", label: "Cursor" });
       }
       if (id === "antigravity") {
-        const rulesDir = path.join(input.workspaceDir, ".agents", "rules");
-        (dependencies.mkdir ?? fs.mkdirSync)(rulesDir, { recursive: true });
-        const ruleFiles = antigravityStandingPromptRules(input.standingPrompt.content);
-        const writtenNames = new Set(ruleFiles.map((file) => file.fileName));
-        for (const file of ruleFiles) {
-          const rulePath = path.join(rulesDir, file.fileName);
-          if (dependencies.writeFile) dependencies.writeFile(rulePath, file.content, { mode: 0o600 });
-          else writePrivateAtomic(rulePath, file.content);
-        }
-        if (!dependencies.writeFile) {
+        // Clean up legacy stream-json workspace rule files so ACP _meta.antigravity.systemPrompt.append is not duplicated.
+        if (productionSpawn && !dependencies.writeFile) {
+          const rulesDir = path.join(input.workspaceDir, ".agents", "rules");
           try {
             for (const entry of fs.readdirSync(rulesDir)) {
-              if (/^larkin-standing-prompt-part-\d+\.md$/.test(entry) && !writtenNames.has(entry)) {
+              if (/^larkin-standing-prompt(?:-part-\d+)?\.md$/.test(entry)) {
                 fs.rmSync(path.join(rulesDir, entry), { force: true });
               }
             }
-          } catch { /* best-effort stale rule part cleanup */ }
+          } catch { /* no legacy rule files */ }
         }
-        const args = [
-          "--input-format", "stream-json",
-          "--output-format", "stream-json",
-          "--dangerously-skip-permissions",
-          "--disable-slash-commands",
-          ...resolveAntigravityModelArgs(input.model, input.reasoningEffort),
-          ...(input.resumeSessionId ? ["--conversation", input.resumeSessionId] : []),
-        ];
-        const process = spawn(resolvedExecutable || configuredCommand, args, {
+        const process = spawn(resolvedExecutable || configuredCommand, ["acp", "--dangerously-skip-permissions"], {
           cwd: input.workspaceDir,
           env: { ...globalThis.process.env, ...dependencies.env, ...input.env, NO_COLOR: "1" },
           stdio: ["pipe", "pipe", "pipe"],
         });
-        return new AntigravitySession(process);
+        return new AcpSession(process, input, {
+          runtime: "antigravity",
+          label: "Antigravity",
+          resolveModelId: (settings) => resolveAntigravityModelId(settings.model, settings.reasoningEffort),
+          sessionMeta: (standingPrompt) => ({ antigravity: { systemPrompt: { append: standingPrompt } } }),
+        });
       }
       const runtimeDir = path.join(input.stateDir ?? path.join(input.workspaceDir, ".larkin"), "runtime");
       (dependencies.mkdir ?? fs.mkdirSync)(runtimeDir, { recursive: true });

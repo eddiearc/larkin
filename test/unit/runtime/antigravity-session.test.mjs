@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import path from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, test } from "bun:test";
 import {
-  antigravityStandingPromptRules,
   createNativeRuntimeAdapter,
-  resolveAntigravityModelArgs,
+  resolveAntigravityModelId,
 } from "../../../dist/runtime/runtime-adapters.mjs";
 
 const children = new Set();
@@ -15,7 +13,7 @@ afterEach(() => {
   children.clear();
 });
 
-class FakeAgyProcess extends EventEmitter {
+class FakeAcpProcess extends EventEmitter {
   constructor() { super(); children.add(this); }
   stdout = new PassThrough();
   stderr = new PassThrough();
@@ -28,7 +26,12 @@ class FakeAgyProcess extends EventEmitter {
     end: () => { this.ended = true; },
   };
   kill(signal) { this.killed.push(signal); return true; }
-  send(message) { this.stdout.write(`${JSON.stringify(message)}\n`); }
+  send(message) { this.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`); }
+  request(method) { return this.writes.filter((write) => write.method === method).at(-1); }
+  requests(method) { return this.writes.filter((write) => write.method === method); }
+  respond(method, result) { this.send({ id: this.request(method).id, result }); }
+  fail(method, error) { this.send({ id: this.request(method).id, error }); }
+  update(sessionId, update) { this.send({ method: "session/update", params: { sessionId, update } }); }
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -42,151 +45,176 @@ const create = (overrides = {}) => ({
 });
 
 async function startSession(overrides = {}, options = {}) {
-  const child = new FakeAgyProcess();
+  const child = new FakeAcpProcess();
   const launches = [];
   const files = [];
-  const session = await createNativeRuntimeAdapter("antigravity", {
+  const adapter = createNativeRuntimeAdapter("antigravity", {
     spawn: (command, args, spawnOptions) => { launches.push({ command, args, cwd: spawnOptions.cwd }); return child; },
     mkdir: () => {},
     writeFile: (file, content) => files.push({ file, content }),
     ...options,
-  }).createSession(create(overrides));
+  });
+  const session = await adapter.createSession(create(overrides));
   const events = [];
   session.subscribe((event) => events.push(event));
   await flush();
-  return { child, launches, files, session, events };
+  return { adapter, child, launches, files, session, events };
 }
 
-test("Antigravity launches stream-json headless mode with --model, --effort, and --conversation only when set", async () => {
-  const unpinned = await startSession({ model: "default" });
-  assert.deepEqual(unpinned.launches, [{
+async function ready(child, { sessionId = "conv-1", model = "gemini-4-neon-high", setModel = false } = {}) {
+  child.respond("initialize", {
+    protocolVersion: 1,
+    agentCapabilities: {
+      loadSession: true,
+      sessionCapabilities: { resume: {}, load: {} },
+      _meta: { antigravity: { systemPrompt: { append: true } } },
+    },
+  });
+  await flush();
+  child.respond("session/new", { sessionId, models: { currentModelId: model, availableModels: [] } });
+  await flush();
+  if (setModel) {
+    child.respond("session/set_model", {});
+    await flush();
+  }
+}
+
+test("Antigravity launches ACP mode with --dangerously-skip-permissions, native systemPrompt.append, and direct busyInput", async () => {
+  const { adapter, child, launches, files, session, events } = await startSession({ model: "default" });
+  assert.equal(adapter.capabilities.busyInput, "direct");
+  assert.deepEqual(launches, [{
     command: "agy",
-    args: ["--input-format", "stream-json", "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands"],
+    args: ["acp", "--dangerously-skip-permissions"],
     cwd: "/tmp/agy-workspace",
   }]);
-  const pinned = await startSession({ model: "gemini-4-neon-medium", reasoningEffort: "high", resumeSessionId: "conv-42" });
-  assert.deepEqual(pinned.launches[0].args, [
-    "--input-format", "stream-json",
-    "--output-format", "stream-json",
-    "--dangerously-skip-permissions",
-    "--disable-slash-commands",
-    "--model", "gemini-4-neon-high",
-    "--effort", "high",
-    "--conversation", "conv-42",
-  ]);
-  assert.deepEqual(resolveAntigravityModelArgs("gemini-pro-orchestrator-neon", null), ["--model", "gemini-pro-orchestrator-neon"]);
-  assert.deepEqual(resolveAntigravityModelArgs("default", null), []);
+  assert.deepEqual(files, [], "Antigravity ACP injects standing prompt via protocol _meta instead of writing workspace rule files");
+
+  await ready(child, { sessionId: "conv-1", model: "gemini-4-neon-high" });
+  assert.deepEqual(child.request("session/new").params, {
+    cwd: "/tmp/agy-workspace",
+    mcpServers: [],
+    _meta: { antigravity: { systemPrompt: { append: "standing rules" } } },
+  });
+  assert.equal(session.sessionId, "conv-1");
+  assert.equal(session.effectiveModel, "gemini-4-neon-high");
+  assert.deepEqual(events, [{ type: "session-init", sessionId: "conv-1", model: "gemini-4-neon-high" }]);
+
+  assert.equal(resolveAntigravityModelId("gemini-4-neon-medium", "high"), "gemini-4-neon-high");
+  assert.equal(resolveAntigravityModelId("gemini-pro-orchestrator-neon", null), "gemini-pro-orchestrator-neon");
+  assert.equal(resolveAntigravityModelId("default", null), undefined);
 });
 
-test("Antigravity writes standing prompt into .agents/rules/larkin-standing-prompt.md and splits prompts above 24KB", async () => {
-  const { files } = await startSession();
-  assert.deepEqual(files.map(({ file }) => file), [path.join("/tmp/agy-workspace", ".agents", "rules", "larkin-standing-prompt.md")]);
-  assert.match(files[0].content, /^---\ntrigger: always_on\ndescription: "Larkin standing prompt"\n---\nstanding rules\n$/);
+test("Antigravity applies pinned model and effort via session/set_model and supports live updateSettings", async () => {
+  const { child, session, events } = await startSession({ model: "gemini-4-neon-medium", reasoningEffort: "low" });
+  await ready(child, { sessionId: "conv-2", model: "gemini-4-neon-high", setModel: true });
+  assert.deepEqual(child.request("session/set_model").params, {
+    sessionId: "conv-2",
+    modelId: "gemini-4-neon-low",
+  });
+  assert.equal(session.effectiveModel, "gemini-4-neon-low");
+  assert.deepEqual(events, [{ type: "session-init", sessionId: "conv-2", model: "gemini-4-neon-low" }]);
 
-  const largePrompt = Array.from({ length: 400 }, (_, i) => `Rule line ${i}: ${"x".repeat(70)}`).join("\n");
-  const parts = antigravityStandingPromptRules(largePrompt);
-  assert.ok(parts.length >= 2);
-  assert.equal(parts[0].fileName, "larkin-standing-prompt.md");
-  assert.equal(parts[1].fileName, "larkin-standing-prompt-part-2.md");
-  for (const part of parts) {
-    assert.ok(Buffer.byteLength(part.content, "utf8") <= 23_500);
-    assert.match(part.content, /^---\ntrigger: always_on\n/);
-  }
+  assert.equal(session.updateSettings({ model: "gemini-pro-orchestrator-neon", reasoningEffort: null }), true);
+  assert.deepEqual(child.request("session/set_model").params, {
+    sessionId: "conv-2",
+    modelId: "gemini-pro-orchestrator-neon",
+  });
+  assert.equal(session.updateSettings({ model: "default", reasoningEffort: null }), false, "clearing pinned model falls back to restart");
 });
 
-test("Antigravity defers prompts before init, then maps streaming text_delta, tool steps, and result to normalized events", async () => {
+test("Antigravity maps ACP streaming chunks, CommandLine tool calls, usage_update, and mid-turn direct busyInput steer", async () => {
   const { child, session, events } = await startSession();
   assert.equal((await session.prompt({ inputId: "early", kind: "initial", text: "too early" })).status, "deferred");
-  assert.equal(child.writes.length, 0);
+  await ready(child, { sessionId: "conv-3" });
 
-  child.send({ event: "init", conversation_id: "conv-1", init: { cwd: "/tmp/agy-workspace", model: "gemini-4-neon-high", permission_mode: "always-proceed" } });
+  child.update("conv-3", { sessionUpdate: "usage_update", used: 24065, size: 1048576 });
+  assert.deepEqual(await session.getContextUsage(), { tokens: 24065, contextWindow: 1048576 });
+
+  assert.deepEqual(await session.prompt({ inputId: "i1", kind: "initial", text: "first" }), { status: "accepted", inputId: "i1" });
+  child.update("conv-3", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "我先" } });
+  child.update("conv-3", {
+    sessionUpdate: "tool_call",
+    toolCallId: "call_1",
+    name: "run_command",
+    kind: "execute",
+    status: "in_progress",
+    title: "echo hi",
+    rawInput: { CommandLine: "echo hi" },
+  });
+
+  // Mid-turn steer sends a new session/prompt immediately while the tool is still running.
+  assert.deepEqual(await session.busyInput({ inputId: "i2", kind: "inbox_update", text: "steer" }), { status: "accepted", inputId: "i2" });
+  const [first, second] = child.requests("session/prompt");
+  assert.deepEqual(second.params, { sessionId: "conv-3", prompt: [{ type: "text", text: "steer" }] });
+
+  child.send({ id: first.id, result: { stopReason: "end_turn" } });
   await flush();
-  assert.equal(session.sessionId, "conv-1");
-  assert.deepEqual(await session.prompt({ inputId: "i1", kind: "initial", text: "hello" }), { status: "accepted", inputId: "i1" });
-  assert.deepEqual(child.writes, [{ event: "user", message: { content: [{ type: "text", text: "hello" }] } }]);
+  assert.equal(events.filter((e) => e.type === "turn-end").length, 0, "superseded prompt must not close the active turn");
 
-  child.send({ event: "step_update", step_update: { conversation_id: "conv-1", step_index: 0, state: "DONE", step_type: "user_input" } });
-  child.send({ event: "step_update", step_update: { conversation_id: "conv-1", step_index: 1, state: "ACTIVE", step_type: "agent_response", text_delta: "我先" } });
-  child.send({ event: "step_update", step_update: { conversation_id: "conv-1", step_index: 1, state: "DONE", step_type: "agent_response", text_delta: "看一下" } });
-  child.send({ event: "step_update", step_update: { conversation_id: "conv-1", step_index: 2, state: "ACTIVE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { CommandLine: "echo hi" } } } });
-  child.send({ event: "step_update", step_update: { conversation_id: "conv-1", step_index: 2, state: "DONE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { CommandLine: "echo hi" }, output: "hi\n" } } });
-  child.send({ event: "step_update", step_update: { conversation_id: "conv-1", step_index: 3, state: "DONE", step_type: "tool", tool_name: "read_file", tool_info: { name: "read_file", parameters: { Path: "/missing" }, error: { type: "NOT_FOUND", message: "missing" } } } });
-  child.send({ event: "step_update", step_update: { conversation_id: "conv-1", step_index: 4, state: "DONE", step_type: "agent_response", text_delta: "完成" } });
-  child.send({ event: "result", result: { conversation_id: "conv-1", status: "SUCCESS", response: "我先看一下完成", num_turns: 1 } });
+  child.update("conv-3", { sessionUpdate: "tool_call_update", toolCallId: "call_1", status: "completed" });
+  child.update("conv-3", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "完成" } });
+  child.send({ id: second.id, result: { stopReason: "end_turn" } });
   await flush();
 
-  assert.equal(session.sessionId, "conv-1");
-  assert.deepEqual(events, [
-    { type: "session-init", sessionId: "conv-1", model: "gemini-4-neon-high" },
+  assert.deepEqual(events.filter((e) => e.type !== "session-init"), [
     { type: "turn-start" },
     { type: "text-delta", text: "我先", newBlock: true },
-    { type: "text-delta", text: "看一下" },
-    { type: "activity", activity: "text", text: "我先看一下" },
-    { type: "activity", activity: "tool", name: "run_command", text: "echo hi", toolId: "step-2" },
-    { type: "tool-result", ok: true, name: "run_command", toolId: "step-2" },
-    { type: "activity", activity: "tool", name: "read_file", text: "{\"Path\":\"/missing\"}", toolId: "step-3" },
-    { type: "tool-result", ok: false, name: "read_file", toolId: "step-3" },
+    { type: "activity", activity: "text", text: "我先" },
+    { type: "activity", activity: "tool", name: "run_command", text: "echo hi", toolId: "call_1" },
+    { type: "tool-result", ok: true, toolId: "call_1" },
     { type: "text-delta", text: "完成", newBlock: true },
     { type: "activity", activity: "text", text: "完成" },
-    { type: "turn-end", sessionId: "conv-1" },
+    { type: "turn-end", sessionId: "conv-3" },
   ]);
 });
 
-test("Antigravity gates busyInput until the active turn emits result, then starts the next turn", async () => {
-  const { child, session, events } = await startSession();
-  child.send({ event: "init", conversation_id: "conv-1", init: { cwd: "/tmp/agy-workspace" } });
+test("Antigravity prefers session/resume with fallback to session/load and session/new", async () => {
+  const { child, session } = await startSession({ resumeSessionId: "conv-old" });
+  child.respond("initialize", {
+    protocolVersion: 1,
+    agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, load: {} } },
+  });
   await flush();
-  await session.prompt({ inputId: "i1", kind: "initial", text: "first" });
-  const queued = session.busyInput({ inputId: "i2", kind: "inbox_update", text: "second" });
+  assert.deepEqual(child.request("session/resume").params, {
+    sessionId: "conv-old",
+    cwd: "/tmp/agy-workspace",
+    mcpServers: [],
+    _meta: { antigravity: { systemPrompt: { append: "standing rules" } } },
+  });
+  child.fail("session/resume", { code: -32603, message: "resume unsupported" });
   await flush();
-  assert.equal(child.writes.length, 1, "busyInput waits for the active turn result");
-
-  child.send({ event: "result", result: { conversation_id: "conv-1", status: "SUCCESS", response: "done 1", num_turns: 1 } });
-  assert.deepEqual(await queued, { status: "accepted", inputId: "i2" });
-  assert.equal(child.writes.length, 2);
-  assert.deepEqual(child.writes[1].message.content, [{ type: "text", text: "second" }]);
-  assert.equal(events.filter((e) => e.type === "turn-start").length, 2);
-  assert.equal(events.filter((e) => e.type === "turn-end").length, 1);
+  assert.equal(child.request("session/load").params.sessionId, "conv-old");
+  child.fail("session/load", { code: -32603, message: "session not found" });
+  await flush();
+  child.respond("session/new", { sessionId: "conv-fresh", models: { currentModelId: "gemini-4-neon-high" } });
+  await flush();
+  assert.equal(session.sessionId, "conv-fresh");
 });
 
-test("Antigravity classifies invalid model, auth errors, cancel, and process close", async () => {
-  const { child, session, events } = await startSession();
-  child.send({ event: "init", conversation_id: "conv-1", init: { cwd: "/tmp/agy-workspace" } });
+test("Antigravity classifies unknown model as configuration-error, auth errors, session/cancel, and close", async () => {
+  const badModel = await startSession({ model: "nonexistent-model" });
+  badModel.child.respond("initialize", { protocolVersion: 1, agentCapabilities: {} });
   await flush();
+  badModel.child.respond("session/new", { sessionId: "conv-bad", models: { currentModelId: "gemini-4-neon-high" } });
+  await flush();
+  badModel.child.fail("session/set_model", { code: -32602, message: "Unknown model ID: nonexistent-model" });
+  await flush();
+  assert.equal(badModel.events.some((e) => e.type === "configuration-error"), true);
+
+  const { child, session, events } = await startSession();
+  await ready(child, { sessionId: "conv-auth" });
   await session.prompt({ inputId: "i1", kind: "initial", text: "go" });
   await session.cancel("stop");
-  assert.deepEqual(child.killed, ["SIGINT"]);
-  child.send({ event: "result", result: { conversation_id: "conv-1", status: "ERROR", error: "authentication required" } });
+  assert.deepEqual(child.request("session/cancel"), { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "conv-auth" } });
+  child.fail("session/prompt", { code: -32000, message: "authentication required" });
   await flush();
   const authErr = events.find((e) => e.type === "input-error");
   assert.equal(authErr.errorCategory, "auth");
   assert.equal(authErr.retryable, false);
 
-  await session.prompt({ inputId: "i2", kind: "initial", text: "bad model" });
-  child.send({ event: "result", result: { conversation_id: "conv-1", status: "ERROR", error: "invalid model selection: nope" } });
-  await flush();
-  assert.equal(events.some((e) => e.type === "configuration-error"), true);
-
-  const closing = session.close("done");
+  await session.close("done");
   assert.equal(child.ended, true);
-  assert.equal(child.killed.at(-1), "SIGINT", "close waits for graceful stdin EOF exit before SIGTERM");
+  assert.equal(child.killed.at(-1), "SIGTERM");
   child.emit("exit", 0, null);
-  await closing;
   assert.deepEqual(events.at(-1), { type: "closed", code: 0, signal: null });
-});
-
-test("Antigravity rejects queued busyInput and rejects prompts after close", async () => {
-  const { child, session } = await startSession();
-  child.send({ event: "init", conversation_id: "conv-close", init: { cwd: "/tmp/agy-workspace" } });
-  await flush();
-  await session.prompt({ inputId: "i1", kind: "initial", text: "first" });
-  const queued = session.busyInput({ inputId: "i2", kind: "inbox_update", text: "second" });
-  const closing = session.close("replace after stall");
-  const rejected = await queued;
-  assert.equal(rejected.status, "rejected");
-  assert.equal(rejected.retryable, true);
-  const afterClose = await session.prompt({ inputId: "i3", kind: "initial", text: "late" });
-  assert.equal(afterClose.status, "rejected");
-  child.emit("exit", 0, null);
-  await closing;
 });

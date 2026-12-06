@@ -718,6 +718,16 @@ export function createDashboardConfigController({
         }
         return true;
       }
+      // An Orca bot picks its model inside Orca, so this is the authored "default" entry via the shared fallback.
+      if (requestUrl.pathname === "/api/models/orca" && req.method === "GET") {
+        try {
+          assertPrivateReadRequest(req, csrfCapability);
+          json(res, 200, { models: await resolveModelDirectory("orca", requestUrl.searchParams.get("agent") || "") });
+        } catch (error) {
+          sendError(res, error, "读取 Orca 模型列表失败");
+        }
+        return true;
+      }
       if (requestUrl.pathname === "/api/config" && req.method === "PATCH") {
         try {
           assertWriteRequest(req, csrfCapability);

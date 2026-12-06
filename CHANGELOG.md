@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.36
+
+Added the `orca` runtime, which drives one chat of a local Orca bot instead of starting an agent CLI. It is transport only: the Runtime Host's own notices go out through `orca agent send` (with `--now` while the bot is working, which Orca injects into the running turn), the turn ends when `orca agent wait` reports the newest notice's turn done, and the liveness probe reads `orca agent list`. Inbox, redelivery, watchdog and the standing prompt are the Host's existing ones; the standing prompt is written verbatim into a marked section of the bot's `SOUL.md`. `larkin config orca bot <name> [--orca-chat <id>]` binds the bot and its Home chat, and only the `cli` reply mode is accepted.
+
 ## 0.5.35
 
 Migrated the `antigravity` runtime adapter from `agy --input-format stream-json` to native ACP (`agy acp --dangerously-skip-permissions`), unifying it with `cursor` on a shared `AcpSession`. Antigravity now supports `busyInput: "direct"` mid-turn steering (so follow-up Feishu messages sent while an Agent is mid-task are injected immediately without interrupting running tools and switch cleanly to a continuation card), native standing-prompt injection via `_meta.antigravity.systemPrompt.append` (removing `.agents/rules/larkin-standing-prompt*.md` workspace files), fast `session/resume` without history replay, live model/effort updates via `session/set_model`, and `getContextUsage()` via ACP `usage_update`.

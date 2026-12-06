@@ -18,6 +18,7 @@ import type {
   UpstreamProviderError,
 } from "./runtime-contracts.js";
 import { isPiThinkingLevel } from "./pi-model-catalog.js";
+import { createOrcaRuntimeAdapter, ORCA_CAPABILITIES, type OrcaRuntimeDependencies } from "./orca-runtime.js";
 import { PiRpcClient, type PiRpcClientOptions } from "./pi-rpc-client.js";
 import { traceProcessBoundary } from "../platform/process-boundary-trace.js";
 import { loadTelemetryConfig } from "../platform/telemetry-config.js";
@@ -115,6 +116,8 @@ export interface NativeRuntimeAdapterDependencies {
   claudeCommand?: string;
   cursorCommand?: string;
   antigravityCommand?: string;
+  /** Orca has no child process; its adapter takes its own dependency set. */
+  orca?: OrcaRuntimeDependencies;
   writeFile?: typeof fs.writeFileSync;
   mkdir?: typeof fs.mkdirSync;
   env?: NodeJS.ProcessEnv;
@@ -1410,6 +1413,7 @@ const CAPABILITIES: Record<RuntimeId, RuntimeCapabilities> = {
   pi: { standingPrompt: "append", sessionResume: true, busyInput: "boundary", cancel: true },
   cursor: { standingPrompt: "append", sessionResume: true, busyInput: "direct", cancel: true },
   antigravity: { standingPrompt: "append", sessionResume: true, busyInput: "direct", cancel: true },
+  orca: ORCA_CAPABILITIES,
 };
 
 function configuredModel(model: string | undefined): string | undefined {
@@ -1667,6 +1671,7 @@ async function createPiRpcBackend(input: RuntimeSessionCreate, dependencies: Nat
 }
 
 export function createNativeRuntimeAdapter(id: RuntimeId | string, dependencies: NativeRuntimeAdapterDependencies = {}): RuntimeAdapter {
+  if (id === "orca") return createOrcaRuntimeAdapter({ env: dependencies.env, ...dependencies.orca });
   if (id !== "codex" && id !== "claude" && id !== "pi" && id !== "cursor" && id !== "antigravity") throw new Error(`Unsupported native runtime: ${id}`);
   const spawn = dependencies.spawn ?? ((command, args, options) => nodeSpawn(command, args, options as any) as unknown as ProcessLike);
   let resolvedExecutable: string | null = null;

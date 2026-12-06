@@ -15,6 +15,9 @@ jobs:
   source-checks:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Forks of this repository have no private publication denylist; they fall back to the generic tree check.
+      PUBLICATION_DENYLIST_AVAILABLE: ${{ secrets.LARKIN_PUBLICATION_DENYLIST != '' }}
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -33,12 +36,12 @@ jobs:
       - name: Verify complete dependency notices
         run: bun run licenses:check
 
-      - name: Verify generic public source tree for fork pull requests
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+      - name: Verify generic public source tree for fork pull requests and repositories without the private denylist
+        if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) || env.PUBLICATION_DENYLIST_AVAILABLE != 'true'
         run: bun run publication:check:tree
 
       - name: Prepare private publication denylist for trusted runs
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && env.PUBLICATION_DENYLIST_AVAILABLE == 'true'
         env:
           PRIVATE_DENYLIST: ${{ secrets.LARKIN_PUBLICATION_DENYLIST }}
         run: |
@@ -47,7 +50,7 @@ jobs:
           printf '%s\n' "$PRIVATE_DENYLIST" > "$RUNNER_TEMP/larkin-publication-denylist.txt"
 
       - name: Verify trusted public source tree
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && env.PUBLICATION_DENYLIST_AVAILABLE == 'true'
         run: bun run scripts/check-publication.mjs --tree-only --trusted --denylist "$RUNNER_TEMP/larkin-publication-denylist.txt"
 
       - name: Scan source for credential leaks

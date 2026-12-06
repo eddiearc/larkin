@@ -31,7 +31,11 @@ test("PR and main CI retain Linux source checks and add a blocking native Window
   assert.match(workflow, /bun run licenses:check/);
   assert.match(workflow, /bun run publication:check:tree/);
   assert.match(workflow, /github\.event\.pull_request\.head\.repo\.full_name != github\.repository/);
-  assert.match(workflow, /if: github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository[\s\S]{0,160}secrets\.LARKIN_PUBLICATION_DENYLIST/);
+  // Trusted runs use the private denylist only when it exists; without it (a fork of this repository) they fall back to the generic tree check.
+  assert.match(workflow, /PUBLICATION_DENYLIST_AVAILABLE: \$\{\{ secrets\.LARKIN_PUBLICATION_DENYLIST != '' \}\}/);
+  assert.match(workflow, /if: \(github\.event_name == 'pull_request' && github\.event\.pull_request\.head\.repo\.full_name != github\.repository\) \|\| env\.PUBLICATION_DENYLIST_AVAILABLE != 'true'\n\s+run: bun run publication:check:tree/);
+  assert.equal(workflow.match(/if: \(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\) && env\.PUBLICATION_DENYLIST_AVAILABLE == 'true'/g)?.length, 2);
+  assert.match(workflow, /if: \(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.head\.repo\.full_name == github\.repository\) && env\.PUBLICATION_DENYLIST_AVAILABLE == 'true'[\s\S]{0,160}secrets\.LARKIN_PUBLICATION_DENYLIST/);
   assert.doesNotMatch(workflow, /pull_request_target/);
   assert.match(workflow, /--trusted --denylist "\$RUNNER_TEMP\/larkin-publication-denylist\.txt"/);
   assert.match(workflow, /gitleaks\/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3/);

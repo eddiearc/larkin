@@ -467,7 +467,7 @@ test("GET /api/config lists four runtimes and /api/models/builtin-pi is unhandle
     assert.equal(projected.status, 200);
     assert.equal(projected.body.agents[0].runtime, "pi");
     assert.equal(projected.body.agents[0].runtimeOption, "pi");
-    assert.deepEqual(projected.body.runtimeOptions, ["codex", "claude", "pi", "cursor", "antigravity"]);
+    assert.deepEqual(projected.body.runtimeOptions, ["codex", "claude", "pi", "cursor", "antigravity", "orca"]);
     assert.equal(Object.hasOwn(projected.body.runtimeModels, "builtin-pi"), false);
     assert.ok(Object.hasOwn(projected.body.runtimeModels, "pi"));
     calls.length = 0;
@@ -648,7 +648,10 @@ test("every runtime the Dashboard offers has a model directory endpoint", async 
   for (const runtime of runtimeOptions) {
     const response = await get(controller, `/api/models/${runtime}?agent=${APP}`);
     assert.equal(response.handled, true, runtime);
-    assert.deepEqual(response.body.models, [{ id: "default", label: `default: ${runtime}` }]);
+    // Orca has no local catalog to discover: the bot chooses its model inside Orca.
+    assert.deepEqual(response.body.models, runtime === "orca"
+      ? [{ id: "default", label: "default (Orca bot setting)", verified: "dynamic" }]
+      : [{ id: "default", label: `default: ${runtime}` }]);
   }
 });
 

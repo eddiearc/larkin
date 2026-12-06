@@ -362,5 +362,7 @@ export function collectCapabilities(config: DashboardWorkspaceConfig, agentId: s
   if (runtime === "claude") return { runtime, items: claudeCapabilities(workspace, homes, display), unsupported: [] };
   if (runtime === "cursor") return { runtime, items: cursorCapabilities(workspace, homes, display), unsupported: ["plugin"] };
   if (runtime === "antigravity") return { runtime, items: antigravityCapabilities(workspace, homes, display), unsupported: [] };
+  // An Orca bot loads its skills and tools inside Orca (`orca bot tools`), not from this Agent workspace.
+  if (runtime === "orca") return { runtime, items: [], unsupported: ["skill", "subagent", "plugin", "mcp"] };
   return { runtime, items: piCapabilities(workspace, homes, display), unsupported: ["subagent", "plugin", "mcp"] };
 }

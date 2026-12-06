@@ -2,7 +2,7 @@
 
 ## Repository purpose
 
-Larkin is a local Runtime Host that connects externally installed `pi`, `codex`, `claude`, `cursor-agent`, and `agy` (Antigravity CLI) runtimes to Feishu. It does not ship a bundled agent runtime. Keep changes within the current product and repository boundaries.
+Larkin is a local Runtime Host that connects externally installed `pi`, `codex`, `claude`, `cursor-agent`, and `agy` (Antigravity CLI) runtimes, plus chats of local Orca bots (`orca` runtime, driven through `orca agent send/wait/list`), to Feishu. It does not ship a bundled agent runtime. Keep changes within the current product and repository boundaries.
 
 ## Public directory map
 

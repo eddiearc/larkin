@@ -67,7 +67,7 @@ Usage:
   larkin setup --runtime pi            Non-interactive setup for an externally installed runtime
 
 Options:
-  --runtime <runtime>                   Required without a TTY. Agent runtime: pi | codex | claude | cursor | antigravity
+  --runtime <runtime>                   Required without a TTY. Agent runtime: pi | codex | claude | cursor | antigravity | orca
   --model <id>                          Optional model ID; otherwise the runtime default is used.
                                           Use \`larkin model\` after setup to inspect or switch.
   --from-cli-profile <name>            Optional: reuse an existing official lark-cli profile

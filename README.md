@@ -93,6 +93,15 @@ During setup, choose one of the five externally installed runtimes: Pi (`pi`), C
 
 `larkin setup --model <id>` optionally stores a catalog model for that runtime. After setup, use `larkin model` and `larkin runtime` to inspect or switch. For Pi, Larkin talks to your installed `pi --mode rpc` and verifies the RPC handshake and compaction capability contract.
 
+### Orca bot runtime
+
+The `orca` runtime drives one chat of a local Orca bot instead of starting an agent CLI. Larkin keeps everything else as it is for the other runtimes: the Feishu connection, wake decisions, the Inbox, redelivery, the watchdog, reply checks and the standing prompt. The adapter only carries the Runtime Host's own notices over the local `orca agent` commands (no Orca Cloud, no webhook, no secret): `orca agent send` wakes the chat, a notice for a working bot adds `--now` so Orca injects it into the running turn, `orca agent wait` on the newest notice marks the turn end, and `orca agent list` answers the watchdog's liveness probe (`blocked`/`waiting`, or no update within `LARKIN_TURN_TOOL_IDLE_TIMEOUT_MS`, counts as stalled). The standing prompt is written verbatim into the bot's `SOUL.md` between `<!-- larkin:begin … -->` and `<!-- larkin:end -->`; text outside those markers is never edited. Only the `cli` reply mode is accepted. Bind it from a terminal:
+
+```bash
+larkin config orca bot "<Orca bot name>" --agent <App ID>   # the bot's Home chat; --orca-chat <id> picks another open chat
+larkin config runtime orca --agent <App ID>
+```
+
 ### Optional Pi tmux-backed bash
 
 On macOS and Linux with `tmux` 3.2 or newer installed, Larkin provides a small tmux-backed Bash tool. Commands run in their requested directory, including non-Git directories and paths with spaces. By default the tool waits up to 30 seconds, then returns a `taskId` while the same command continues; `background: true` returns immediately. The `tmux` tool lists, inspects and stops tasks owned by that Pi instance. Completed background commands notify the Agent. There is no Larkin-imposed 60-second kill or ten-minute command limit.

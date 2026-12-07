@@ -29,6 +29,8 @@ export interface InteractionOrchestratorOptions {
   watch?: typeof fs.watch;
   /** Test-only crash seam after Runtime acceptance and before outbox acknowledgement. */
   afterRuntimeDelivery?(): void;
+  /** Mark the interacted card as being handled (the host's processing reaction); best effort. */
+  markProcessing?(agent: InteractionAgent, cardMessageId: string): void;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -222,6 +224,9 @@ export class HostInteractionOrchestrator {
       this.log(`interaction 入箱失败 agent=${agent.name}: ${errorMessage(error)}`);
       return { toast: { type: "error", content: "暂时无法受理，请稍后重试。" } };
     }
+    // The toast is easy to miss, so the card itself also shows it is being handled.
+    try { this.options.markProcessing?.(agent, event.messageId); }
+    catch (error) { this.log(`interaction 处理中表情失败 agent=${agent.name}: ${errorMessage(error)}`); }
     void Promise.resolve()
       .then(() => this.options.deliveryTarget.deliver(agent.agentId, envelope))
       .catch((error) => this.log(`interaction Runtime 投递失败（Inbox 已保留） agent=${agent.name}: ${errorMessage(error)}`));

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.46
+
+A card interaction now also shows on the card. The toast 「收到，处理中」 is easy to miss, so when a `card.action.trigger` reaches an Agent, its bot also adds a processing reaction to the card message. This is the same processing reaction a message that asks the bot for something already gets, and it ends the same way. It is removed when the Agent's turn that handled the press ends (after the 1-second idle grace), when the Runtime errors or goes offline, or after 15 minutes at the latest, and no completion reaction is added.
+
+The processing reaction is no longer always `OnIt`. Each time, Larkin picks one at random from Feishu emoji that all mean 「收到、在办」: `OnIt`, `Get`, `OneSecond`, `Typing`, `MUSCLE`, `FISTBUMP`, `SALUTE`, `GoGoGo`. Each was checked against the real reactions API. Messages and card interactions use the same set.
+
+A Feishu redelivery of the same `event_id` adds nothing. A card that already carries the reaction, or has one being added, gets no second one when pressed again, and its reaction stays until the turn handling the presses ends. Adding the reaction is best effort: when Feishu refuses it (no permission, message too old), Larkin only logs it, and the toast and Inbox delivery are unchanged. Cards from `interaction create` already redraw to a processing state and get no reaction.
+
 ## 0.5.45
 
 An Agent can now update a card it sent itself. A message the Agent sends through Larkin with `im +messages-send` or `+messages-reply` is recorded as one of its write anchors, the same anchor an interacted card gets in 0.5.44. A later `larkin im messages patch --message-id <that message>` therefore passes the guarded write check. Before, the check accepted only messages in the Agent's Inbox records, so patching the Agent's own card failed with 「本 Agent 的 Inbox 记录里没有 om_…」. A message the Agent neither received nor sent is still refused, and so is another Agent's message. Write anchors are capped at 4096 per Agent: the oldest are dropped first, except any a reminder still uses. Feishu only allows a message to be updated within 14 days of sending anyway.

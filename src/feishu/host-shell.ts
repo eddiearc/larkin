@@ -728,6 +728,7 @@ export function createHostShell({
     deliveryTarget: runtimeHost,
     channelFor: (agent) => interactionChannels.get(agent.agentId),
     log,
+    markProcessing: (agent, cardMessageId) => processingEyes.add(agent as ConfiguredAgent, cardMessageId),
   });
   const emptyPendingDocumentComments = (): PendingDocumentCommentState => ({ version: 3, items: {} });
   const validPendingDocumentComment = (value: unknown): value is PendingDocumentComment => {

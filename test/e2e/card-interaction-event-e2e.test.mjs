@@ -8,6 +8,7 @@ import { createAgentStateStore } from "../../dist/agent/agent-state-store.mjs";
 import { InteractionStateMachine } from "../../dist/agent/interaction-state-machine.mjs";
 import { runAgentCli } from "../../dist/app/agent-cli.mjs";
 import { runLarkCli } from "../../dist/app/lark-cli.mjs";
+import { PROCESSING_REACTIONS } from "../../dist/feishu/host-processing-eye.mjs";
 
 // A Feishu card.action.trigger on a card the Agent drew itself travels the real handler the Host
 // registers on the channel dispatcher, lands in the canonical Inbox, wakes the Runtime, is read by
@@ -86,10 +87,24 @@ test("a card.action.trigger on an Agent-drawn card reaches its Inbox as the lark
     };
     return channel;
   } };
+  // Every official lark-cli call the Host makes; reaction adds can be made to fail.
+  const larkCalls = [];
+  let reactionIds = 0;
+  let failReactions = false;
+  const execFileImpl = (_command, args, _options, callback) => {
+    larkCalls.push(args);
+    if (args.includes("POST") && args.some((arg) => String(arg).endsWith("/reactions"))) {
+      if (failReactions) callback(Object.assign(new Error("exit 1"), { code: 1 }), JSON.stringify({ ok: false, error: { code: 231003, message: "no permission" } }), "");
+      else callback(null, JSON.stringify({ ok: true, data: { reaction_id: `react_${++reactionIds}` } }), "");
+    } else callback(null, JSON.stringify({ ok: true, data: {} }), "");
+    return {};
+  };
+  const reactionCalls = (method) => larkCalls.filter((args) => args.includes(method) && args.some((arg) => String(arg).includes("/reactions")));
   const shell = createHostShell({
     env: { ...process.env, LARKIN_HOME: root, LARKIN_CONFIG_DIR: root, LARKIN_SERVER_ID: "server-card-event-e2e",
       LARKIN_AGENTS_CONFIG: JSON.stringify([config]), LARKIN_INBOUND_DROUGHT_SEC: "0" },
-    runtimeHost, channelPackage, eventSourceStartDelayMs: 0,
+    runtimeHost, channelPackage, eventSourceStartDelayMs: 0, execFileImpl,
+    managedCliForAgent: () => ({ command: { command: "/test/official-lark-cli", argsPrefix: [], version: "1.0.100" }, env: {} }),
   });
   const store = createAgentStateStore(root, AGENT_ID);
   const agentEnv = { LARKIN_CONFIG_DIR: root, LARKIN_AGENT_ID: AGENT_ID };
@@ -110,8 +125,21 @@ test("a card.action.trigger on an Agent-drawn card reaches its Inbox as the lark
     assert.equal(deliveries[0].envelope.kind, "interaction");
     assert.equal(channel.cardUpdates.length, 0, "the Host must not touch the Agent's card");
 
-    // 2. A Feishu redelivery of the same event_id is recognised.
+    // 1b. The card itself shows it is being handled: one OnIt reaction on that card message.
+    await waitFor(() => reactionCalls("POST").length === 1, "processing reaction");
+    const [post] = reactionCalls("POST");
+    assert.ok(post.includes(`/open-apis/im/v1/messages/${CARD}/reactions`));
+    assert.ok(PROCESSING_REACTIONS.includes(JSON.parse(post[post.indexOf("--data") + 1]).reaction_type.emoji_type),
+      "the card gets one of the processing reactions messages use");
+
+    // 2. A Feishu redelivery of the same event_id is recognised, and so is a second press of the
+    //    same card while the first is being handled: neither stacks another reaction.
     await callback(trigger("evt_claim_1", value));
+    assert.deepEqual(await callback(trigger("evt_claim_again", value)), { toast: { type: "info", content: "收到，处理中" } });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(reactionCalls("POST").length, 1, "one card carries at most one processing reaction");
+    assert.equal(deliveries.filter(({ envelope }) => envelope.message_id === "interaction_evt_claim_again").length, 1,
+      "the second press is still a new event for the Agent");
 
     // 3. A card from `interaction create` on the same channel keeps its managed run.
     const machine = new InteractionStateMachine({ stateStore: store, agentId: AGENT_ID });
@@ -122,7 +150,9 @@ test("a card.action.trigger on an Agent-drawn card reaches its Inbox as the lark
     assert.match(JSON.stringify(managedAck), /Agent 正在处理/);
     assert.ok(managedAck.card, "interaction create cards still project their processing state");
     await waitFor(() => deliveries.some(({ envelope }) => envelope.interaction_run_id), "managed run wake");
-    assert.equal(deliveries.filter(({ envelope }) => !envelope.interaction_run_id).length, 1);
+    assert.equal(deliveries.filter(({ envelope }) => !envelope.interaction_run_id).length, 2);
+    assert.equal(reactionCalls("POST").some((args) => args.some((arg) => String(arg).includes("om_managedCard"))), false,
+      "an interaction create card shows its processing state on the card, not as a reaction");
 
     // 4. The Agent polls and reads the Feishu event in lark-cli field names.
     const poll = capture();
@@ -151,6 +181,20 @@ test("a card.action.trigger on an Agent-drawn card reaches its Inbox as the lark
     }), 0, patch.output.stderr);
     const native = calls.find((args) => args.includes("patch"));
     assert.deepEqual(native.slice(1), ["im", "messages", "patch", "--message-id", CARD, "--data", data, "--as", "bot"]);
+
+    // 6. When the turn that handled the press ends, the reaction is removed, as for a message.
+    for (const listener of subscribers) listener({ type: "activity", agentId: AGENT_ID, activity: "working" });
+    for (const listener of subscribers) listener({ type: "activity", agentId: AGENT_ID, activity: "idle" });
+    await waitFor(() => reactionCalls("DELETE").length === 1, "processing reaction removal");
+    assert.ok(reactionCalls("DELETE")[0].includes(`/open-apis/im/v1/messages/${CARD}/reactions/react_1`));
+
+    // 7. A reaction Feishu refuses (no permission, message too old) only logs: the toast and the
+    //    Inbox delivery are unchanged.
+    failReactions = true;
+    const refusedAck = await callback(trigger("evt_old_card", value, { messageId: "om_oldCard" }));
+    assert.deepEqual(refusedAck, { toast: { type: "info", content: "收到，处理中" } });
+    await waitFor(() => deliveries.some(({ envelope }) => envelope.message_id === "interaction_evt_old_card"), "delivery despite reaction failure");
+    assert.equal(reactionCalls("POST").length, 2, "the reaction was attempted and refused");
   } finally {
     await shell.shutdown("test");
     fs.rmSync(root, { recursive: true, force: true });

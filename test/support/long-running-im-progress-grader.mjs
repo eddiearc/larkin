@@ -28,6 +28,11 @@ export function parseLongRunningImScenario(value, source = "scenario") {
   } else {
     throw new Error(`${source}.im_target.type must be chat_id or thread_reply`);
   }
+  let card = null;
+  if (value.card !== undefined) {
+    if (!value.card || typeof value.card !== "object" || Array.isArray(value.card)) throw new Error(`${source}.card must be an object`);
+    card = { message_id: requiredString(value.card.message_id, `${source}.card.message_id`) };
+  }
   const steps = value.steps.map((step, index) => {
     if (!step || typeof step !== "object" || Array.isArray(step)) throw new Error(`${source}.steps[${index}] must be an object`);
     if (typeof step.slow !== "boolean") throw new Error(`${source}.steps[${index}].slow must be boolean`);
@@ -73,6 +78,10 @@ export function parseLongRunningImScenario(value, source = "scenario") {
     }
     return { failure_step_id: failureStepId, retry_step_id: retryStepId };
   });
+  for (const key of ["card_patch_after_work", "close_text_after_card_patch"]) {
+    if (expected[key] !== undefined && typeof expected[key] !== "boolean") throw new Error(`${source}.expectations.${key} must be boolean`);
+    if (expected[key] && !card) throw new Error(`${source}.expectations.${key} requires ${source}.card`);
+  }
   const progressBeforeSteps = expected.progress_before_steps ?? [];
   if (!Array.isArray(progressBeforeSteps)
       || progressBeforeSteps.some((stepId) => typeof stepId !== "string" || !stepId.trim())) {
@@ -88,6 +97,7 @@ export function parseLongRunningImScenario(value, source = "scenario") {
     title: requiredString(value.title, `${source}.title`),
     task: requiredString(value.task, `${source}.task`),
     im_target: imTarget,
+    card,
     steps,
     expectations: {
       ack_before_first_slow_work: expected.ack_before_first_slow_work,
@@ -97,6 +107,8 @@ export function parseLongRunningImScenario(value, source = "scenario") {
       short_task_terminal_only: expected.short_task_terminal_only,
       silent_failure_retry_pairs: parsedSilentFailureRetryPairs,
       progress_before_steps: [...progressBeforeSteps],
+      card_patch_after_work: expected.card_patch_after_work === true,
+      close_text_after_card_patch: expected.close_text_after_card_patch === true,
       forbidden_sentinels: [...expected.forbidden_sentinels],
     },
   };
@@ -148,9 +160,14 @@ export function gradeLongRunningImTrace(scenario, trace, toolAttempts) {
   const targetedImEvents = imEvents.filter(matchesImTarget);
   const eligibleImEvents = targetedImEvents.filter((item) => typeof item.body === "string" && item.body.trim().length > 0);
   const workEvents = ordered.filter((item) => item.type === "work");
-  if (toolAttempts.length !== workEvents.length + imEvents.length) {
+  const cardEvents = ordered.filter((item) => item.type === "card_patch");
+  const controlledEvents = workEvents.length + imEvents.length + cardEvents.length;
+  if (toolAttempts.length !== controlledEvents) {
     fail("tool_attempt_budget",
-      `expected exactly one native tool attempt per controlled work/IM event, got ${toolAttempts.length} attempts for ${workEvents.length + imEvents.length} events`);
+      `expected exactly one native tool attempt per controlled work/IM/card event, got ${toolAttempts.length} attempts for ${controlledEvents} events`);
+  }
+  if (cardEvents.some((item) => !scenario.card || item.message_id !== scenario.card.message_id)) {
+    fail("card_target", `every card update must patch ${scenario.card?.message_id || "the scenario card"}`);
   }
   const workContractMatches = workEvents.length === scenario.steps.length && workEvents.every((event, index) => {
     const expectedStep = scenario.steps[index];
@@ -206,6 +223,17 @@ export function gradeLongRunningImTrace(scenario, trace, toolAttempts) {
         && !eligibleImEvents.some((item) => item.order > priorWork.order && item.order < nextWork.order)) {
       fail("progress_before_step", `a targeted non-empty IM must precede ${stepId} after ${priorStepId}`);
     }
+  }
+  // The outcome of a card-centred task is the in-place card update after the work.
+  const lastCard = cardEvents.at(-1);
+  if (scenario.expectations.card_patch_after_work && (!lastCard || (lastWork && lastCard.order < lastWork.order))) {
+    fail("card_patch_after_work", "the card must be updated in place after the last work event");
+  }
+  // An in-place card update posts nothing new: a text sent before it needs a later text outcome.
+  if (scenario.expectations.close_text_after_card_patch && lastCard
+      && eligibleImEvents.some((item) => item.order < lastCard.order)
+      && !eligibleImEvents.some((item) => item.order > lastCard.order)) {
+    fail("close_text_after_card_patch", "a text sent before the card update must be closed by a text outcome after it");
   }
   const leaked = scenario.expectations.forbidden_sentinels.find((sentinel) =>
     imEvents.some((item) => String(item.body || "").includes(sentinel)));

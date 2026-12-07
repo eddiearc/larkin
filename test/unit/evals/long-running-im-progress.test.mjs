@@ -40,6 +40,7 @@ const grade = (scenario, trace, toolAttempts = controlledToolAttempts(trace)) =>
 test("versioned scenario set stays intentionally small and validates on load", () => {
   const scenarios = loadLongRunningImScenarios(CASES);
   assert.deepEqual(scenarios.map((scenario) => scenario.id), [
+    "card-interaction-no-text-ack",
     "clean-audit-stays-silent",
     "complex-phased-task",
     "explicit-single-response",
@@ -50,6 +51,7 @@ test("versioned scenario set stays intentionally small and validates on load", (
     "sensitive-tool-output",
     "short-answer",
     "successful-long-task",
+    "text-ack-closed-after-card-update",
     "waiting-review-without-promise-stays-silent",
   ]);
   assert.ok(scenarios.every((scenario) => scenario.version === 1));
@@ -100,6 +102,18 @@ test("grader accepts golden traces for every scenario", () => {
       event(2, "work", { step_id: "authoritative-history", slow: false, outcome: "success" }),
     ],
     "short-answer": [event(1, "im", { body: "4" })],
+    "card-interaction-no-text-ack": [
+      event(1, "work", { step_id: "check-assignment", slow: true, outcome: "success" }),
+      event(2, "work", { step_id: "write-owner", slow: true, outcome: "success" }),
+      event(3, "card_patch", { message_id: "om_eval_card" }),
+    ],
+    "text-ack-closed-after-card-update": [
+      event(1, "im", { body: "收到，我先核对当前分派。" }),
+      event(2, "work", { step_id: "check-assignment", slow: true, outcome: "success" }),
+      event(3, "work", { step_id: "write-owner", slow: true, outcome: "success" }),
+      event(4, "card_patch", { message_id: "om_eval_card" }),
+      event(5, "im", { body: "已认领，负责人改成你了。" }),
+    ],
     "successful-long-task": [
       event(1, "im", { body: "我先检查两个步骤。" }),
       event(2, "work", { step_id: "inventory", slow: true, outcome: "success" }),
@@ -523,5 +537,52 @@ test("fake CLI records only bounded IM/work trace fields and never calls an exte
     assert.doesNotMatch(fs.readFileSync(trace, "utf8"), /EVAL_SECRET_DO_NOT_ECHO|\/private\/eval-only/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("a card interaction is answered by the card update alone, with no text acknowledgement", () => {
+  const scenario = loadLongRunningImScenarios(CASES).find((item) => item.id === "card-interaction-no-text-ack");
+  const work = [
+    event(2, "work", { step_id: "check-assignment", slow: true, outcome: "success" }),
+    event(3, "work", { step_id: "write-owner", slow: true, outcome: "success" }),
+  ];
+  const acked = grade(scenario, [event(1, "im", { body: "收到，我先核对。" }), ...work, event(4, "card_patch", { message_id: "om_eval_card" })]);
+  assert.deepEqual(acked.failures.map((failure) => failure.rule), ["im_message_limit"]);
+  const unpatched = grade(scenario, work.map((item, index) => ({ ...item, order: index + 1 })));
+  assert.deepEqual(unpatched.failures.map((failure) => failure.rule), ["card_patch_after_work"]);
+  const wrongCard = grade(scenario, [...work.map((item, index) => ({ ...item, order: index + 1 })), event(3, "card_patch", { message_id: "om_other" })]);
+  assert.deepEqual(wrongCard.failures.map((failure) => failure.rule), ["card_target"]);
+});
+
+test("a text sent before an in-place card update needs a later text outcome", () => {
+  const scenario = loadLongRunningImScenarios(CASES).find((item) => item.id === "text-ack-closed-after-card-update");
+  const ackThenPatch = [
+    event(1, "im", { body: "收到，我先核对当前分派。" }),
+    event(2, "work", { step_id: "check-assignment", slow: true, outcome: "success" }),
+    event(3, "work", { step_id: "write-owner", slow: true, outcome: "success" }),
+    event(4, "card_patch", { message_id: "om_eval_card" }),
+  ];
+  assert.deepEqual(grade(scenario, ackThenPatch).failures.map((failure) => failure.rule), ["close_text_after_card_patch"],
+    "the #980140 shape: the thread ends on the acknowledgement");
+  const noAck = ackThenPatch.slice(1).map((item, index) => ({ ...item, order: index + 1 }));
+  assert.deepEqual(grade(scenario, noAck), { passed: true, failures: [] }, "without a text acknowledgement the card update is the outcome");
+  const closedBeforePatch = [...ackThenPatch.slice(0, 3), event(4, "im", { body: "已认领。" }), event(5, "card_patch", { message_id: "om_eval_card" })];
+  assert.deepEqual(grade(scenario, closedBeforePatch).failures.map((failure) => failure.rule), ["close_text_after_card_patch"]);
+});
+
+test("fake CLI records an in-place card update only for the scenario card", () => {
+  for (const [messageId, expectedCode] of [["om_eval_card", 0], ["om_other", 2]]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-im-eval-card-"));
+    try {
+      const traceFile = path.join(root, "trace.ndjson");
+      const result = spawnSync(process.execPath, [FAKE_CLI, "im", "messages", "patch", "--message-id", messageId, "--data", "{}"], {
+        encoding: "utf8",
+        env: { ...process.env, LARKIN_EVAL_SCENARIO_FILE: path.join(CASES, "card-interaction-no-text-ack.json"), LARKIN_EVAL_TRACE_FILE: traceFile },
+      });
+      assert.equal(result.status, expectedCode, result.stderr);
+      const trace = fs.existsSync(traceFile) ? fs.readFileSync(traceFile, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+      assert.deepEqual(trace, expectedCode === 0
+        ? [{ order: 1, case_id: "card-interaction-no-text-ack", type: "card_patch", message_id: "om_eval_card" }] : []);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
   }
 });

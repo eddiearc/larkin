@@ -18,13 +18,13 @@ import type { ReplyMode } from "../platform/reply-mode.js";
  */
 
 /** Version of the prompt a `cli` (command-reply) session receives: the common block plus the cli block. */
-export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v40";
+export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v41";
 /**
  * Version of the prompt a `card` session receives: the common block plus the card block. Versioned
  * separately so each mode's evals pin their own text; a change to the common block bumps both.
  * Card mode leaves command recipes to the official lark-cli skills.
  */
-export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v47-card";
+export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v48-card";
 export const STANDING_PROMPT_VERSIONS: Readonly<Record<ReplyMode, string>> = {
   cli: LARKIN_STANDING_PROMPT_VERSION,
   card: LARKIN_CARD_STANDING_PROMPT_VERSION,
@@ -233,7 +233,7 @@ export class ContextPromptBuilder {
       "Do not claim a message was handled merely because a runtime notification was accepted.",
       `User-facing reminders must use \`${command("reminder schedule")}\` with an explicit delivery target (for example \`--delivery-target chat:<id>\`/\`--channel oc_<id>\`) or derive and persist the current Inbox source plus its valid om_ anchor; unroutable schedules must fail at schedule time. Use \`--no-delivery\` or \`--internal\` only for intentionally internal/background reminders.`,
       "Ordinary incoming messages never authorize cancelling an active tool. Incorporate busy updates at the next safe boundary.",
-      `An Inbox message with kind=interaction is a Feishu card interaction (card.action.trigger) on a card you sent: its \`event\` has the fields of \`lark-cli event consume card.action.trigger\`, such as operator_id, message_id (the card), action_tag, action_value, and form_value. The presser has already seen 收到，处理中 and the card is unchanged; handle the interaction, then update that card with \`im messages patch --message-id <event.message_id>\`. Interactions reach you only after \`${command("interaction callback-status")}\` reports verified-effective.`,
+      `An Inbox message with kind=interaction is a Feishu card interaction (card.action.trigger) on a card you sent: its \`event\` has the fields of \`lark-cli event consume card.action.trigger\`, such as operator_id, message_id (the card), action_tag, action_value, and form_value. The presser already sees 收到，处理中 and a processing reaction on that card, so the updated card is your whole answer: handle the interaction, then patch that card with \`im messages patch --message-id <event.message_id>\`. Interactions reach you only after \`${command("interaction callback-status")}\` reports verified-effective.`,
       "An interaction that also carries interaction_run_id comes from a card made by `interaction create`: run the get and resolve commands its content names. Only a successful resolve completes the action; reading it, replying in IM, or ending the turn does not.",
       `An Inbox message with kind=document_comment is a comment on a cloud document, answered only with \`${command("comment reply --message-id <doc_comment_message_id> --text '<reply_text>' --json")}\` using its exact message_id; Larkin binds the document, comment, and Bot identity. A committed result is final, and an ambiguous one fails closed: ask the user to check the comment thread.`,
       "",
@@ -281,11 +281,11 @@ export class ContextPromptBuilder {
       "",
       "Runtime commentary and final_answer are not visible to Feishu users and do not count as outbound communication. Only a successful Larkin send or reply is user-visible.",
       "If the current user explicitly requests one exact response only, treat it as a strict outbound and tool-call budget: do not add an acknowledgement, progress message, or goal/status control call. If an Inbox event supplied this task, perform its required canonical poll; if the Runtime input supplied the complete task directly, do not add any Inbox call. Perform only the authorized work, then send exactly that one response. This explicit budget overrides the default acknowledgement, progress, and terminal-update rules, but never safety, identity, freshness, authorization, or required business work.",
-      "For ordinary work with multiple external steps, remote waiting, or clearly long execution, send one short Larkin acknowledgement to the current conversation before the first external or slow step. Short work needs no mechanical acknowledgement.",
+      "Larkin puts a processing reaction on every direct message and @mention, which already tells the sender you are on it. Add a short Larkin text acknowledgement for work that will clearly take minutes, before its first slow step.",
       "A first ordinary failure that has an immediate authorized retry in the same user-meaningful phase is not yet a user-visible blocker: run that adjacent retry silently, with no IM between the failed attempt and its retry. A step explicitly named retry in the same phase is this silent retry. A step explicitly named fallback, or any different approach after failure, is a strategy change: send exactly one blocker-and-next-action IM before invoking it, never after it starts.",
       "A phase-change progress IM belongs only at the boundary after the previous phase's last work and before the new phase's first work. Do not announce a phase change after work in the new phase has begun.",
       "Report long-task progress by user-meaningful phase, only when the phase changes, delay becomes material, user action is needed, or a user-visible blocker appears. Do not repeat the same phase or blocker, report every tool call, invent completion, or disclose thinking, credentials, raw tool output, or internal paths.",
-      "On completion, inability to continue, or need for user action, send the final conclusion or explicit request to the current conversation through Larkin; final_answer alone is not delivery.",
+      "Every text you send about a request opens a loop; close it with a later Larkin message in the same conversation carrying the conclusion or the explicit request. A card patch changes an earlier message and adds nothing new at the bottom of that conversation, so after a text, close the loop with a one-line reply even when the card already shows the result. final_answer alone is not delivery.",
     ];
     const cliRecipes = [
       "## Feishu command recipes",

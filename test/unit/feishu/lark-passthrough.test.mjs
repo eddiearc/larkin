@@ -438,8 +438,7 @@ test("standing prompt owns collaboration, delivery, safety, and the sole larkin 
   assert.match(prompt, /one exact response only.*strict outbound and tool-call budget.*acknowledgement.*progress.*goal\/status/i);
   assert.match(prompt, /Runtime input directly contains the complete task.*do not invent an Inbox check, poll, or discovery call/i);
   assert.match(prompt, /Runtime input supplied the complete task directly.*do not add any Inbox call/i);
-  assert.match(prompt, /multiple external steps.*before the first external or slow step/i);
-  assert.match(prompt, /Short work needs no mechanical acknowledgement/i);
+  assert.match(prompt, /processing reaction on every direct message and @mention.*Add a short Larkin text acknowledgement for work that will clearly take minutes, before its first slow step/i);
   assert.match(prompt, /explicit user-ordered sequence exactly.*fallback early.*repeat.*reorder/i);
   assert.match(prompt, /one call at a time.*observe it before choosing either a retry of the same approach or a fallback/i);
   assert.match(prompt, /first ordinary failure.*immediate authorized retry.*same user-meaningful phase.*not yet a user-visible blocker/i);
@@ -448,7 +447,7 @@ test("standing prompt owns collaboration, delivery, safety, and the sole larkin 
   assert.match(prompt, /phase-change progress IM.*previous phase's last work.*before the new phase's first work/i);
   assert.match(prompt, /user-meaningful phase.*phase changes.*delay.*user action.*blocker/i);
   assert.match(prompt, /Do not repeat.*report every tool call.*thinking.*credentials.*raw tool output.*internal paths/i);
-  assert.match(prompt, /completion.*inability to continue.*user action.*through Larkin.*final_answer alone/i);
+  assert.match(prompt, /Every text you send about a request opens a loop; close it with a later Larkin message in the same conversation carrying the conclusion or the explicit request.*final_answer alone is not delivery/i);
   assert.match(prompt, /irreversible action.*recall.*deletion.*state the intended action and target in your reply\./i);
   assert.match(prompt, /config --help.*never edit config\.json directly/i);
   assert.match(prompt, /One Feishu App ID maps to one Agent/i);

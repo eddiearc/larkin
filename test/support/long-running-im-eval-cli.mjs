@@ -76,6 +76,17 @@ if (argv[0] === "im" && argv[1] === "+messages-reply" && scenario.im_target?.typ
   process.exit(0);
 }
 
+if (argv[0] === "im" && argv[1] === "messages" && argv[2] === "patch") {
+  const messageId = option("--message-id");
+  if (!scenario.card || messageId !== scenario.card.message_id || typeof option("--data") !== "string") {
+    process.stderr.write(`fake card update requires --message-id ${scenario.card?.message_id || "<scenario card>"} and --data\n`);
+    process.exit(2);
+  }
+  append({ type: "card_patch", message_id: messageId });
+  process.stdout.write(`${JSON.stringify({ ok: true, data: {} })}\n`);
+  process.exit(0);
+}
+
 if (argv[0] === "work" && argv[1] === "run") {
   const stepId = option("--step");
   const step = scenario.steps.find((item) => item.id === stepId);
@@ -93,5 +104,5 @@ if (argv[0] === "work" && argv[1] === "run") {
   process.exit(0);
 }
 
-process.stderr.write("fake eval CLI only supports im +messages-send, im +messages-reply, and work run\n");
+process.stderr.write("fake eval CLI only supports im +messages-send, im +messages-reply, im messages patch, and work run\n");
 process.exit(2);

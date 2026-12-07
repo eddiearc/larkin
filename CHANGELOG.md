@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.48
+
+The standing prompt now treats a text about a request as a loop the Agent must close. Three existing sentences are rewritten, and none are added:
+
+- **Card interaction (common block).** The presser already sees 「收到，处理中」 and a processing reaction on the card, so the updated card is the whole answer: handle the interaction, then patch that card.
+- **Acknowledgement (`cli`).** Larkin's processing reaction on every direct message and @mention already tells the sender the Agent is on it. A short text acknowledgement is added only for work that will clearly take minutes, before its first slow step. Before, every task with several external steps got one.
+- **Delivery (`cli`).** Every text the Agent sends about a request opens a loop, closed by a later Larkin message in the same conversation carrying the conclusion or the explicit request. A card patch changes an earlier message and adds nothing new at the bottom of the conversation, so after a text the Agent closes the loop with a one-line reply even when the card already shows the result.
+
+Before this, an Agent could reply 「收到，我先核对」 in a thread and then only patch its card, so the thread ended on the acknowledgement and the work looked stuck.
+
+The long-running IM eval learns an in-place card update and adds two scenarios: `card-interaction-no-text-ack`, where a card press is answered only by patching the card, and `text-ack-closed-after-card-update`, where a text sent before the card patch must be followed by a text conclusion. Standing prompt `larkin-standing-v41`, card mode `larkin-standing-v48-card`.
+
 ## 0.5.47
 
 An Agent can now upload a file as a spreadsheet attachment. Larkin's lark-cli gate refused every raw `lark-cli api` call ("generic API 会旁路 Runtime identity/freshness policy"), and official lark-cli has no typed command for the sheet attachment upload, since `drive +upload` only targets a folder or a wiki node. The gate now lets exactly one raw call through: `api POST /open-apis/drive/v1/medias/upload_all` with `--file` and an inline `--data` JSON object whose `parent_type` is `sheet_file` and whose `parent_node` is the spreadsheet token. The returned file token is then written with `sheets +cells-set` as `type=attachment`. The call is passed through unchanged and runs as the bot. Only `--as`, `--format`, `--json`, `--jq`, and `--dry-run` may accompany it. Any other method, path, parent_type, `--data @file` or stdin, `--params`, `--output`, or extra argument is refused as before, and so is every other raw API call.

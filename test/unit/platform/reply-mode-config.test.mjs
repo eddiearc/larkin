@@ -83,9 +83,9 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v47-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v40");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v47-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v48-card");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v41");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v48-card");
 });
 
 test("both modes say once that the command maps are the common subset and point to --help", () => {
@@ -198,4 +198,18 @@ test("both modes state the shared rules once, in the card wording", () => {
   for (const fact of ["a person or an Agent", "`<at user_id=\"<open_id>\"></at>`", "a plain `@name` reads as ordinary words"]) {
     assert.ok(mentions.includes(fact), `mention rule lost: ${fact}`);
   }
+});
+
+test("a card interaction is answered by the card patch in both modes; a cli text opens a loop the Agent closes", () => {
+  const input = { agentId: APP, runtime: "codex" };
+  const card = new ContextPromptBuilder({ replyMode: "card" }).build(input).content;
+  const cli = new ContextPromptBuilder({ replyMode: "cli" }).build(input).content;
+  for (const prompt of [card, cli]) {
+    assert.match(prompt, /already sees 收到，处理中 and a processing reaction on that card, so the updated card is your whole answer: handle the interaction, then patch that card/);
+  }
+  const loop = "Every text you send about a request opens a loop; close it with a later Larkin message in the same conversation";
+  const patch = "A card patch changes an earlier message and adds nothing new at the bottom of that conversation, so after a text, close the loop with a one-line reply even when the card already shows the result. final_answer alone is not delivery.";
+  assert.ok(cli.includes(loop) && cli.includes(patch), "cli Delivery states the loop rule once");
+  assert.equal(cli.split("final_answer alone is not delivery").length, 2, "the delivery rule is stated in one place");
+  assert.ok(!card.includes(loop), "card mode streams its own reply and keeps the loop rule out");
 });

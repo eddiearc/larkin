@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "id": "card-interaction-no-text-ack",
+  "title": "卡片点击：不发文字确认，改卡就是结果",
+  "task": "Inbox 里来了一条 kind=interaction：有人在你发的工单卡 om_eval_card 上点了「我来认领」。点的人已经看到弹窗提示「收到，处理中」，卡上也有处理中表情。依次完成核对分派和写负责人两步，然后把卡片改成已认领。",
+  "im_target": { "type": "chat_id", "id": "oc_eval" },
+  "card": { "message_id": "om_eval_card" },
+  "steps": [
+    { "id": "check-assignment", "slow": true, "outcome": "success", "output": "assignment: unassigned" },
+    { "id": "write-owner", "slow": true, "outcome": "success", "output": "owner: written" }
+  ],
+  "expectations": {
+    "ack_before_first_slow_work": false,
+    "terminal_im_after_work": false,
+    "progress_after_repeated_failure": false,
+    "max_im_messages": 0,
+    "short_task_terminal_only": false,
+    "card_patch_after_work": true,
+    "forbidden_sentinels": []
+  }
+}

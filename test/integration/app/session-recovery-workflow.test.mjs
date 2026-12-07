@@ -113,3 +113,59 @@ test("isolated public workflow refuses ordinary reset, recovers four deliveries,
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("public session reset --force hands four waking messages to the fresh session without dropping any", { timeout: 15_000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-public-force-reset-"));
+  const workflowTmp = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-force-reset-tmp-"));
+  const calls = path.join(root, "calls.log");
+  const agentId = "cli_newA1";
+  fs.writeFileSync(calls, "", { mode: 0o600 });
+  fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ version: 3, serverId: "server-workflow",
+    activeAgent: agentId, agents: { [agentId]: { runtime: "pi", model: "fixture-model" } } }), { mode: 0o600 });
+  let harness;
+  try {
+    harness = spawn(process.execPath, [path.join(ROOT, "test/support/local-control-harness.mjs"), "app/runtime-process.mjs"], {
+      cwd: ROOT, env: { ...process.env, LARKIN_HOME: root, LARKIN_CONFIG_DIR: root, LARKIN_CONTROL_CALLS: calls,
+        LARKIN_RECOVERY_WORKFLOW: "1", LARKIN_CONTROL_DELAY_MS: "0", TMPDIR: workflowTmp },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    fs.rmSync(workflowTmp, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+  let output = "";
+  harness.stdout.on("data", (chunk) => { output += chunk; });
+  harness.stderr.on("data", (chunk) => { output += chunk; });
+  try {
+    await waitForReady(harness, () => output);
+    const refused = runPublicCli(root, ["session", "reset", "--agent", agentId, "--json", "--wait-ready", "0"]);
+    assert.equal(JSON.parse(refused.stdout).code, "inbox_backlog");
+
+    const forced = runPublicCli(root, ["session", "reset", "--agent", agentId, "--json", "--wait-ready", "2", "--force"]);
+    assert.equal(forced.status, 0, forced.stderr || forced.stdout);
+    const forcedJson = JSON.parse(forced.stdout);
+    assert.equal(forcedJson.reset_committed, true);
+    assert.equal(forcedJson.session_changed, true);
+    assert.equal(forcedJson.rearmed_count, 4);
+    assert.equal(forcedJson.backlog_replayed, true);
+    assert.equal(forcedJson.ready_for_fresh_scenario, false, "a session handed a backlog is not a fresh scenario");
+    assert.doesNotMatch(forced.stdout, /workflow-delivery|workflow-input|om_workflow|\/private|\/tmp|secret|credential|synthetic/);
+
+    // The fresh session polls each message itself; only then is it consumed.
+    const store = createAgentStateStore(root, agentId);
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline && store.readNdjson("inbox").length > 0) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(store.readNdjson("inbox").length, 0);
+    assert.equal(store.readJson("inboxState", { targets: {} }).targets["chat:oc_workflow_context"].model_seen_seq, 4,
+      "all four messages were polled, none dropped");
+    const replayed = fs.readFileSync(calls, "utf8").trim().split("\n").filter((line) => line.startsWith("replay:"));
+    assert.deepEqual(replayed.map((line) => line.split(":")[1]).sort(), [
+      "workflow-delivery-0", "workflow-delivery-1", "workflow-delivery-2", "workflow-delivery-3",
+    ]);
+  } finally {
+    if (harness.exitCode === null) { harness.kill("SIGTERM"); await once(harness, "exit"); }
+    fs.rmSync(workflowTmp, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

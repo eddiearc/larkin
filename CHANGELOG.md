@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.41
+
+`larkin session reset` now counts as backlog only the Inbox messages that wake the Agent. A group message kept without the required @ never wakes the Agent and no longer blocks a reset. Before, every Inbox row counted, so an Agent in a chat that requires an @ could never be reset once someone posted there without one.
+
+`larkin session reset --force` resets even when waking messages are waiting. Every Inbox message is kept, and the waking ones are handed to the fresh session: their deliveries are re-armed, and each message is consumed only when the fresh session polls it. A turn still running refuses the reset with or without `--force`. The JSON result adds `rearmed_count` and `backlog_replayed`.
+
+A refused reset no longer leaves the Agent's status stuck at "Runtime session reset in progress".
+
+An Agent hot-attached with `larkin config apply --agent` now keeps the session its Runtime reports while starting, the same way an Agent attached by `larkin setup` does. Before, those events arrived before the Agent joined the running list and were dropped: the session id was not saved, so every daemon restart started a new session, and `larkin status` showed the Agent as inactive while it was answering messages.
+
 ## 0.5.40
 
 The standing prompt now states the `larkin` command rule once and the same way in both reply modes: `larkin` passes every official lark-cli command through, the command maps list the common ones, and when unsure the Agent runs `larkin <service> --help`. 0.5.39 added that rule at the end of the prompt while the docs map still said to use only its own shortcuts; the docs map now says to use its shortcuts without excluding others, and a missing document locator still stops the Agent instead of letting it guess a token. The cli rule for a main-chat source now says to keep or drop `--reply-in-thread` on the same `+messages-reply` command, and the thread recipe is called a thread reply throughout. Standing prompt `larkin-standing-v38`, card mode `larkin-standing-v45-card`.

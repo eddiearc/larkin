@@ -3,7 +3,7 @@ import { requestSessionRecovery, requestSessionReset, type SessionResetResponse 
 
 interface SessionCliIo { stdout(value: string): void; stderr(value: string): void }
 
-interface SessionArguments { operation: "reset" | "recover"; agentId: string; waitReadyMs: number; reason?: "context-overflow" }
+interface SessionArguments { operation: "reset" | "recover"; agentId: string; waitReadyMs: number; reason?: "context-overflow"; force: boolean }
 
 function sanitizeRecoveryReadiness(value: unknown): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -19,11 +19,17 @@ function parseSessionArguments(args: readonly string[]): SessionArguments {
   const operation = args[0];
   const values = new Map<string, string>();
   let json = false;
+  let force = false;
   for (let index = 1; index < args.length; index += 1) {
     const token = args[index];
     if (token === "--json") {
       if (json) throw new Error("duplicate flag: --json");
       json = true;
+      continue;
+    }
+    if (token === "--force") {
+      if (force) throw new Error("duplicate flag: --force");
+      force = true;
       continue;
     }
     if (!["--agent", "--wait-ready", "--reason"].includes(token)) {
@@ -43,7 +49,9 @@ function parseSessionArguments(args: readonly string[]): SessionArguments {
   const reason = values.get("--reason");
   if (operation === "recover" && reason !== "context-overflow") throw new Error("--reason context-overflow is required for session recover");
   if (operation === "reset" && reason !== undefined) throw new Error("--reason is only valid for session recover");
-  return { operation, agentId, waitReadyMs: Math.round(waitSeconds * 1000), ...(reason ? { reason: reason as "context-overflow" } : {}) };
+  if (operation === "recover" && force) throw new Error("--force is only valid for session reset");
+  return { operation, agentId, waitReadyMs: Math.round(waitSeconds * 1000), force,
+    ...(reason ? { reason: reason as "context-overflow" } : {}) };
 }
 
 export async function runSessionCli(
@@ -77,6 +85,7 @@ export async function runSessionCli(
       })
       : await (dependencies.request ?? requestSessionReset)({
         larkinHome: loaded.config.larkinHome, agentId, waitReadyMs: parsed.waitReadyMs,
+        ...(parsed.force ? { force: true } : {}),
       });
     const output = "recoveryCommitted" in result
       ? {
@@ -95,6 +104,7 @@ export async function runSessionCli(
         session_changed: result.sessionChanged, turns: result.turns, runtime_ready: result.runtimeReady,
         channel_connected: result.channelConnected, reconnecting: result.reconnecting,
         pending_count: result.pendingCount, ready_for_fresh_scenario: result.readyForFreshScenario,
+        ...(parsed.force ? { rearmed_count: result.rearmedCount ?? 0, backlog_replayed: result.backlogReplayed === true } : {}),
         inbound_observed: result.inboundObserved, ...(result.code ? { code: result.code } : {}),
         ...(result.error ? { error: result.error } : {}), ...(result.readiness ? { readiness: result.readiness } : {}),
       };

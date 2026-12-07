@@ -905,3 +905,54 @@ test("drought reconnect scans accepted inbox_update deliveries as a second fallb
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("HostShell keeps the prior readiness when the Runtime refuses a session reset", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-host-reset-refused-"));
+  const agentId = "cli_hostResetRefusedA1";
+  const stateDir = path.join(root, "state", "agents", agentId);
+  const store = createAgentStateStore(root, agentId);
+  store.writeJson("agentState", { sessions: {} });
+  // Kept for context only: a group message without the required @ never wakes the Agent.
+  store.appendNdjson("inbox", { message_id: "om_quiet_refused", chat_id: "oc_quiet_refused", content: "no @" });
+  let listener = () => {};
+  let forceSeen;
+  const runtimeHost = {
+    subscribe(next) { listener = next; return () => {}; },
+    async start() {
+      listener({ type: "agent-status", agentId, status: "active", readiness: { runtime: "codex", state: "ready" } });
+    },
+    async resetSession(_agentId, options) {
+      forceSeen = options?.force;
+      throw Object.assign(new Error(`Agent ${agentId} is not idle`), { code: "agent_busy" });
+    },
+    async deliver() { throw new Error("not used"); },
+    async stop() {},
+    async shutdown() {},
+  };
+  const agent = { agentId, name: agentId, runtime: "codex", model: "gpt-5.6",
+    feishuAppId: agentId, feishuAppSecret: "fixture", feishuProfile: agentId, feishuDomain: "https://open.feishu.cn",
+    workspaceDir: path.join(root, "agents", agentId), stateDir };
+  const env = { LARKIN_HOME: root, LARKIN_CONFIG_DIR: root, LARKIN_SERVER_ID: "server-reset-refused",
+    LARKIN_AGENTS_CONFIG: JSON.stringify([agent]), LARKIN_INBOUND_DROUGHT_SEC: "0" };
+  const channelPackage = { createLarkChannel() { return {
+    botIdentity: { openId: "ou_reset_refused", name: "Reset Refused" }, rawClient: null, dispatcher: { register() {} }, on() {},
+    async connect() {}, async disconnect() {},
+  }; } };
+  const host = createHostShell({ env, runtimeHost, channelPackage, eventSourceStartDelayMs: 0, stateStoreForImpl: () => store });
+  try {
+    await host.start();
+    const deadline = Date.now() + 1_000;
+    while (store.readJson("status", {}).connectedVia !== "channel" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(store.readJson("status", {}).runtimeReadiness.state, "ready");
+    await assert.rejects(host.resetSession(agentId, 0, { force: true }), (error) => error.code === "agent_busy" && error.pendingCount === 0);
+    assert.equal(forceSeen, true);
+    const readiness = store.readJson("status", {}).runtimeReadiness;
+    assert.equal(readiness.state, "ready", "a refused reset leaves no 'reset in progress' readiness behind");
+    assert.doesNotMatch(JSON.stringify(readiness), /reset in progress/);
+  } finally {
+    await host.shutdown("reset refused test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

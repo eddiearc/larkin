@@ -98,9 +98,11 @@ Orca runtime (user terminal only):
   Binds the bot and its Home chat (or the open chat --orca-chat names) that Larkin drives.
 
 Credentials, internal paths, serverId, activeAgent, and raw config are never exposed here.`,
-  session: `Usage: larkin session reset --agent <App ID> --json [--wait-ready <seconds>]
+  session: `Usage: larkin session reset --agent <App ID> --json [--wait-ready <seconds>] [--force]
        larkin session recover --agent <App ID> --reason context-overflow --json [--wait-ready <seconds>]
-Reset replaces one idle, zero-backlog Runtime session. Recover is an explicit operator-only context-window recovery that preserves and replays canonical Inbox deliveries.`,
+Reset replaces one idle Agent's Runtime session; the next turn starts from the standing prompt and workspace instructions. It runs only when the Inbox holds no message that wakes the Agent; a group message kept without the required @ never wakes it and does not count.
+--force also resets with that backlog: every Inbox message is kept, and the waking ones are handed to the fresh session, which handles them in its first turns. A turn still running refuses the reset with or without --force.
+Recover is an explicit operator-only context-window recovery that preserves and replays canonical Inbox deliveries.`,
   comment: `Usage: larkin comment reply --message-id <doc_comment_message_id> --text '<reply>' --json
 Reply as the Runtime-bound Bot to the exact cloud-document comment locator supplied by canonical Inbox. Retrying the same body is idempotent; a different body appends a follow-up reply to the same comment.`,
   telemetry: `Usage: larkin telemetry <status|export|import|flush>
@@ -151,7 +153,7 @@ Usage: larkin <command>
   effort [<level>] Show or set the reasoning effort; use clear to restore the default
   chats            List known chats; use free/strict <oc_id> to configure mention requirements
   config           Inspect effective config/source, edit mention inheritance, or explicitly apply runtime changes
-  session reset    Replace one idle, zero-backlog Agent Runtime session for a fresh scenario
+  session reset    Replace one idle Agent Runtime session; --force keeps and replays waking Inbox backlog
   session recover  Explicitly recover a context-overflowed session and replay retained Inbox deliveries
   comment reply    Reply to the exact cloud-document comment bound by a polled Inbox message
   telemetry        Inspect, export, import, or flush the durable OpenTelemetry trace queue

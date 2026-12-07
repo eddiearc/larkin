@@ -192,8 +192,8 @@ export async function main(env: NodeJS.ProcessEnv = process.env, overrides: {
       if (!tracked.ok) throw new Error(tracked.error || "supervisor 未记录 Agent 热挂载");
     },
     async resetSession(request) {
-      const result = await hostShell.resetSession(request.agentId, request.waitReadyMs);
-      return { ok: result.readyForFreshScenario, agentId: request.agentId, ...result };
+      const result = await hostShell.resetSession(request.agentId, request.waitReadyMs, { force: request.force });
+      return { ok: result.readyForFreshScenario || (result.backlogReplayed && !result.code), agentId: request.agentId, ...result };
     },
     async recoverSession(request) {
       const result = await hostShell.recoverSession(request.agentId, request.reason, request.waitReadyMs);

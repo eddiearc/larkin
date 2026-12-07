@@ -505,6 +505,49 @@ test("duplicate policy flags and values after -- cannot alter target or identity
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test("the sheet attachment upload is the only raw API call that reaches lark-cli", () => {
+  const upload = "/open-apis/drive/v1/medias/upload_all";
+  const data = JSON.stringify({ file_name: "clip.mp4", parent_type: "sheet_file", parent_node: "shtcnSheetToken", size: 1024 });
+  const f = fixture();
+  try {
+    f.setWriteResult({ status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+      stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { file_token: "boxcnUploaded" } })}\n` });
+    for (const argv of [
+      ["api", "POST", upload, "--data", data, "--file", "file=./clip.mp4"],
+      ["api", "POST", upload, `--data=${data}`, "--file=./clip.mp4", "--as", "bot", "--json"],
+    ]) {
+      f.calls.length = 0;
+      const result = f.run(argv);
+      assert.equal(result.code, 0, `${argv.join(" ")}: ${result.stderr}`);
+      assert.equal(f.calls.length, 1);
+      assert.deepEqual(f.calls[0].args.slice(1), argv, "the upload reaches lark-cli unchanged");
+    }
+
+    f.calls.length = 0;
+    for (const argv of [
+      ["api", "POST", upload, "--data", data.replace("sheet_file", "explorer"), "--file", "a.mp4"],
+      ["api", "POST", upload, "--data", JSON.stringify({ parent_type: "sheet_file" }), "--file", "a.mp4"],
+      ["api", "POST", upload, "--data", data],
+      ["api", "POST", upload, "--data", "@body.json", "--file", "a.mp4"],
+      ["api", "POST", upload, "--data", "-", "--file", "a.mp4"],
+      ["api", "POST", upload, "--data", data, "--file", "a.mp4", "--params", "{}"],
+      ["api", "POST", upload, "--data", data, "--file", "a.mp4", "--output", "x"],
+      ["api", "POST", upload, "--data", data, "--file", "a.mp4", "--", "extra"],
+      ["api", "POST", upload, "--data", data, "--data", data, "--file", "a.mp4"],
+      ["api", "post", upload, "--data", data, "--file", "a.mp4"],
+      ["api", "GET", upload, "--data", data, "--file", "a.mp4"],
+      ["api", "POST", "/open-apis/drive/v1/medias/upload_prepare", "--data", data, "--file", "a.mp4"],
+      ["api", "POST", "/open-apis/im/v1/messages", "--data", data, "--file", "a.mp4"],
+      ["api", "POST", upload, "--data", data, "--file", "a.mp4", "--as", "user"],
+    ]) {
+      const result = f.run(argv);
+      assert.equal(result.code, 2, argv.join(" "));
+      assert.match(result.stderr, /generic API|身份边界|参数边界/, argv.join(" "));
+    }
+    assert.equal(f.calls.length, 0, "every other raw API call is denied before spawn");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test("forward merge urgent and raw/API write surfaces remain denied before spawn", () => {
   const f = fixture();
   try {

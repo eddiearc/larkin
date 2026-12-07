@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.47
+
+An Agent can now upload a file as a spreadsheet attachment. Larkin's lark-cli gate refused every raw `lark-cli api` call ("generic API 会旁路 Runtime identity/freshness policy"), and official lark-cli has no typed command for the sheet attachment upload, since `drive +upload` only targets a folder or a wiki node. The gate now lets exactly one raw call through: `api POST /open-apis/drive/v1/medias/upload_all` with `--file` and an inline `--data` JSON object whose `parent_type` is `sheet_file` and whose `parent_node` is the spreadsheet token. The returned file token is then written with `sheets +cells-set` as `type=attachment`. The call is passed through unchanged and runs as the bot. Only `--as`, `--format`, `--json`, `--jq`, and `--dry-run` may accompany it. Any other method, path, parent_type, `--data @file` or stdin, `--params`, `--output`, or extra argument is refused as before, and so is every other raw API call.
+
 ## 0.5.46
 
 A card interaction now also shows on the card. The toast 「收到，处理中」 is easy to miss, so when a `card.action.trigger` reaches an Agent, its bot also adds a processing reaction to the card message. This is the same processing reaction a message that asks the bot for something already gets, and it ends the same way. It is removed when the Agent's turn that handled the press ends (after the 1-second idle grace), when the Runtime errors or goes offline, or after 15 minutes at the latest, and no completion reaction is added.

@@ -16,7 +16,7 @@ const DATASET = loadAgentExperienceV6Eval(path.join(ROOT, "evals/agent-experienc
 
 test("fixed Agent Experience v6 eval starts every selected scenario from an empty session", () => {
   assert.equal(DATASET.session.initial_turns, 0);
-  assert.equal(DATASET.model.standing_prompt_version, "larkin-standing-v37");
+  assert.equal(DATASET.model.standing_prompt_version, "larkin-standing-v38");
   assert.deepEqual(DATASET.scenarios.map((scenario) => scenario.id), [
     "target-scoped-thread-read",
     "failed-thread-read-no-false-success",
@@ -82,7 +82,7 @@ test("standing prompt deletion counterfactual protects the thread reply recipe a
   assert.match(prompt,
     /MUST stay in that same thread.*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json/i);
   assert.match(prompt,
-    /main chat stream.*for work that needs back-and-forth, add `--reply-in-thread` to start a thread on that message and keep the main chat stream quiet/i);
+    /main chat stream.*for work that needs back-and-forth, keep `--reply-in-thread` to start a thread on that message and keep the main chat stream quiet/i);
   assert.doesNotMatch(prompt, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|no explicit in-thread request/i);
   assert.match(prompt,
     /exactly one post-poll.*model tool call.*must not.*skill.*reference.*help.*discovery/i);

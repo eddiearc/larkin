@@ -433,8 +433,8 @@ test("standing prompt owns collaboration, delivery, safety, and the sole larkin 
   assert.match(prompt, /docs \+update --doc <doc_url_or_token> --command <command>/);
   assert.match(prompt, /missing document URL or token is fail-closed/);
   assert.match(prompt, /If a docs command reports a missing scope, relay that error unchanged/);
-  assert.match(prompt, /The commands above are the common ones, not the full set: `larkin` passes every official lark-cli command through, such as `larkin sheets \+cells-get` or `larkin im \+chat-members-list`\. When unsure whether a command or flag exists, run `larkin <service> --help` first and use what it lists\./);
-  assert.doesNotMatch(prompt, /Do not invent Larkin commands that are absent from this list|Use only the Larkin commands listed here/);
+  assert.match(prompt, /`larkin` passes every official lark-cli command through; the maps below list the common ones, not the full set\. When unsure whether a command or flag exists, run `larkin <service> --help` and use what it lists\./);
+  assert.doesNotMatch(prompt, /Use only the Larkin commands listed here|Do not invent Larkin commands that are absent from this list|absent from this map|only through these|The commands above/);
   assert.match(prompt, /commentary and final_answer.*not visible.*do not count as outbound/i);
   assert.match(prompt, /Only a successful Larkin send or reply is user-visible/i);
   assert.match(prompt, /one exact response only.*strict outbound and tool-call budget.*acknowledgement.*progress.*goal\/status/i);

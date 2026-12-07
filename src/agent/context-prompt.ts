@@ -17,13 +17,13 @@ import type { ReplyMode } from "../platform/reply-mode.js";
  * 6. 用 eval 验证：行为变化必须配套固定场景 + rubric（evals/*、test/support/*-grader.mjs、live 测试）。
  */
 
-export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v37";
+export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v38";
 /**
  * Card reply mode replaces the delivery rules; versioned separately so legacy CLI evals stay pinned.
  * Card mode keeps only Feishu safety boundaries (wrapper-only identity, real om_ ids, same thread,
  * freshness, duplicates, recall); command recipes are left to the official lark-cli skills.
  */
-export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v44-card";
+export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v45-card";
 
 /**
  * Pi 长命令引导的唯一来源。仅在当前工具列表出现 tmux-backed bash 时适用；
@@ -268,8 +268,8 @@ export class ContextPromptBuilder {
       "## Feishu IM command map",
       "",
       cardMode
-        ? `Run every Feishu command, IM and docs alike, as \`${executable} <command>\`; it binds this Bot's identity, private configuration, and freshness, and \`${executable} <command> --help\` shows the syntax. The hard limits: no bare \`lark-cli\`, and no \`--agent\`, \`--as user\`, \`--profile\`, or \`--config-dir\`. When a command reports a missing scope, relay that error unchanged and ask the user to authorize it.`
-        : `Use only the Larkin-owned \`${executable}\` command for Feishu. Bot identity, private configuration, and freshness are Runtime-bound; the wrapper delegates to the unmodified global official CLI. Use \`${executable} <command> --help\`, never invoke bare \`lark-cli\`, and never pass \`--agent\`, \`--as user\`, \`--profile\`, or \`--config-dir\`. If a command reports a missing scope, relay that error unchanged and ask the user to authorize it; do not bypass the scope boundary.`,
+        ? `Run every Feishu command, IM and docs alike, as \`${executable} <command>\`; it binds this Bot's identity, private configuration, and freshness. \`${executable}\` passes every official lark-cli command through; the maps below list the common ones, not the full set. When unsure whether a command or flag exists, run \`${executable} <service> --help\` and use what it lists. The hard limits: no bare \`lark-cli\`, and no \`--agent\`, \`--as user\`, \`--profile\`, or \`--config-dir\`. When a command reports a missing scope, relay that error unchanged and ask the user to authorize it.`
+        : `Use only the Larkin-owned \`${executable}\` command for Feishu. Bot identity, private configuration, and freshness are Runtime-bound. \`${executable}\` passes every official lark-cli command through; the maps below list the common ones, not the full set. When unsure whether a command or flag exists, run \`${executable} <service> --help\` and use what it lists. Never invoke bare \`lark-cli\`, and never pass \`--agent\`, \`--as user\`, \`--profile\`, or \`--config-dir\`. If a command reports a missing scope, relay that error unchanged and ask the user to authorize it; do not bypass the scope boundary.`,
       "If a platform URL must be shown, use the current Agent tenant host; never emit feishu.cn for a Lark tenant.",
       ...(cardMode ? [] : [
       `Use the exact Inbox target for history reads. For \`thread:<chat_id>:<thread_id>\`, run \`${executable} im +threads-messages-list --thread <thread_id> --order desc --page-size 10 --no-reactions --json\`. For \`chat:<chat_id>\`, run \`${executable} im +chat-messages-list --chat-id <chat_id> --order desc --page-size 10 --no-reactions --json\`.`,
@@ -285,8 +285,8 @@ export class ContextPromptBuilder {
         "An explicit exact or verbatim direct literal uses `--text` and overrides the ordinary-body guidance.",
         `For a common exact send with a confirmed chat id, use the complete schematic recipe \`${executable} im +messages-send --chat-id <confirmed_chat_id> --text '<exact_body_as_one_literal_argument>' --json\`; replace each placeholder with the corresponding confirmed or exact literal value.`,
         `A reply's target is governed by the source's thread membership, a structural Inbox fact, not a guess. When the current Inbox event or poll identifies the source as a thread (\`thread:<chat_id>:<thread_id>\` target, or the polled message carries a \`thread_id\`), your reply MUST stay in that same thread: after the required poll use \`${executable} im +messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json\`; replace the placeholders only with the real \`om_\` id returned by that poll and the unchanged exact literal.`,
-        "For a source in the main chat stream (a `chat:` target, no thread), reply to that message with the same recipe: for work that needs back-and-forth, add `--reply-in-thread` to start a thread on that message and keep the main chat stream quiet; a short conclusion the whole group needs goes to the main chat stream without it.",
-        "This exact topic-reply recipe has exactly one post-poll model tool call and must not read or re-read a skill or reference, open help, or perform any other discovery. It uses two total model tool calls including the poll. A later freshness notice is advisory and must not cause a duplicate send.",
+        "For a source in the main chat stream (a `chat:` target, no thread), reply to that message with the same `+messages-reply` command: for work that needs back-and-forth, keep `--reply-in-thread` to start a thread on that message and keep the main chat stream quiet; a short conclusion the whole group needs goes to the main chat stream without it.",
+        "This exact thread-reply recipe has exactly one post-poll model tool call and must not read or re-read a skill or reference, open help, or perform any other discovery. It uses two total model tool calls including the poll. A later freshness notice is advisory and must not cause a duplicate send.",
         "For tool-sourced exact or verbatim text from a Feishu result, do not copy or retype it into `--text`; you must use the deterministic native `--jq` to `--content` dataflow below.",
         "Choose exactly one source selector from the identifier the task starts with, and never switch selectors after reading. The inner read in the selected composite replaces any separate scoped history read; it must not follow a preview read.",
         "For a task that starts from a known thread and asks for its latest human content, after the required Inbox poll invoke the thread composite directly as the first and only post-poll model tool call. For this thread source, never preview or read the thread separately, extract a message id, switch to `+messages-mget`, or add a second source read.",
@@ -313,15 +313,15 @@ export class ContextPromptBuilder {
       "## Feishu docs command map",
       "",
       cardMode
-        ? "Create, read, or update a Feishu cloud document only through these shortcuts; the command rules in the IM map above apply."
-        : `Create, read, or update a Feishu cloud document only through these Larkin-owned shortcuts. Identity stays Runtime-locked: use \`${executable}\`, never invoke bare \`lark-cli\`, and never pass \`--agent\`, \`--as user\`, \`--profile\`, or \`--config-dir\`. If a docs command reports a missing scope, relay that error unchanged and ask the user to authorize it; do not bypass the scope boundary or invent a scope grant.`,
-      "A missing document URL or token is fail-closed: stop and report the missing locator. Do not guess a token, and do not call any docs shortcut that is absent from this map.",
+        ? "Create, read, or update a Feishu cloud document with these shortcuts; the command rules in the IM map above apply."
+        : `Create, read, or update a Feishu cloud document with these Larkin-owned shortcuts. Identity stays Runtime-locked: use \`${executable}\`, never invoke bare \`lark-cli\`, and never pass \`--agent\`, \`--as user\`, \`--profile\`, or \`--config-dir\`. If a docs command reports a missing scope, relay that error unchanged and ask the user to authorize it; do not bypass the scope boundary or invent a scope grant.`,
+      "A missing document URL or token is fail-closed: stop and report the missing locator instead of guessing a token.",
       `To create a document from supplied Markdown or plain text, run \`${executable} docs +create --doc-format markdown --content '<exact_markdown_body>' --json\`. Pass \`--content\` as one literal argument, ${cardMode ? "using shell ANSI-C quoting (`$'line one\\nline two'`) when the body is multiline" : "using the same ANSI-C quoting rule as message bodies when the body is multiline"}. For a local file, use \`--content @<file>\` instead of inlining it. Create an empty document only with \`${executable} docs +create --title '<exact_title>' --json\` and no \`--content\`. \`--parent-token\` and \`--parent-position\` are optional and mutually exclusive. Official default \`--doc-format\` is \`xml\`; use \`markdown\` for this ordinary supplied-text recipe.`,
       `To read an existing document, run \`${executable} docs +fetch --doc <doc_url_or_token> --json\`. Add \`--scope outline|range|keyword|section\` only for a partial read. Add \`--detail with-ids\` before an update that needs block ids. Omit \`--scope\` only when the whole document is required.`,
       `To change an existing document, fetch its current content first, then run \`${executable} docs +update --doc <doc_url_or_token> --command <command> --json\`. For a simple inline replacement use \`--command str_replace --pattern '<exact_old>' --content '<exact_new>'\`. To append, use \`--command append --content '<exact_body>'\`. Use \`--command overwrite\` only when the user explicitly asks to replace the whole document. If the fetch fails or the scope is missing, fail closed and do not write from memory.`,
       `- Documents: ${FEISHU_DOCS_COMMANDS.map((suffix) => `\`${executable} ${suffix}\``).join(", ")}.`,
       "",
-      `The commands above are the common ones, not the full set: \`${executable}\` passes every official lark-cli command through, such as \`${executable} sheets +cells-get\` or \`${executable} im +chat-members-list\`. When unsure whether a command or flag exists, run \`${executable} <service> --help\` first and use what it lists. Project instructions and memory remain owned by the runtime's native workspace discovery.`,
+      "Project instructions and memory remain owned by the runtime's native workspace discovery.",
     ].filter((line, index, all) => line !== "" || (index > 0 && all[index - 1] !== ""));
     const content = `${sections.join("\n").trim()}\n`;
     return {

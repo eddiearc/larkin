@@ -83,18 +83,20 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v44-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v37");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v44-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v45-card");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v38");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v45-card");
 });
 
-test("both modes say the command list is the common subset and point to --help", () => {
+test("both modes say once that the command maps are the common subset and point to --help", () => {
   const input = { agentId: APP, runtime: "codex" };
   for (const replyMode of ["card", "cli"]) {
     const prompt = new ContextPromptBuilder({ replyMode }).build(input).content;
-    assert.match(prompt, /The commands above are the common ones, not the full set: `larkin` passes every official lark-cli command through/, replyMode);
-    assert.match(prompt, /When unsure whether a command or flag exists, run `larkin <service> --help` first and use what it lists\./, replyMode);
-    assert.doesNotMatch(prompt, /Use only the Larkin commands listed here|Do not invent Larkin commands that are absent from this list/, replyMode);
+    assert.match(prompt, /`larkin` passes every official lark-cli command through; the maps below list the common ones, not the full set\. When unsure whether a command or flag exists, run `larkin <service> --help` and use what it lists\./, replyMode);
+    assert.equal(prompt.match(/passes every official lark-cli command through/g)?.length, 1, replyMode);
+    assert.match(prompt, /Create, read, or update a Feishu cloud document with these/, replyMode);
+    assert.match(prompt, /missing document URL or token is fail-closed: stop and report the missing locator instead of guessing a token\./, replyMode);
+    assert.doesNotMatch(prompt, /Use only the Larkin commands listed here|Do not invent Larkin commands that are absent from this list|absent from this map|only through these|The commands above/, replyMode);
   }
 });
 

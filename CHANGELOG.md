@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.40
+
+The standing prompt now states the `larkin` command rule once and the same way in both reply modes: `larkin` passes every official lark-cli command through, the command maps list the common ones, and when unsure the Agent runs `larkin <service> --help`. 0.5.39 added that rule at the end of the prompt while the docs map still said to use only its own shortcuts; the docs map now says to use its shortcuts without excluding others, and a missing document locator still stops the Agent instead of letting it guess a token. The cli rule for a main-chat source now says to keep or drop `--reply-in-thread` on the same `+messages-reply` command, and the thread recipe is called a thread reply throughout. Standing prompt `larkin-standing-v38`, card mode `larkin-standing-v45-card`.
+
 ## 0.5.39
 
 In `cli` reply mode, a reply to a main-chat message now follows the same thread judgement as card mode's command replies. A message inside a thread is still always answered in that thread. For a message in the main chat stream, work that needs back-and-forth starts a thread on that message with `--reply-in-thread` and keeps the main chat stream quiet, and a short conclusion the whole group needs goes to the main chat stream without it; the Agent decides. Before, the standing prompt allowed a thread only when the user or the Inbox event explicitly asked for one, so an Agent whose own AGENTS.md says to reply in a thread still replied in the main chat. Both reply modes also stop telling the Agent that the listed `larkin` commands are the only ones allowed. The list is the common subset: `larkin` passes every official lark-cli command through, such as `larkin sheets +cells-get` or `larkin im +chat-members-list`, and when unsure the Agent runs `larkin <service> --help` first. Standing prompt `larkin-standing-v37`, card mode `larkin-standing-v44-card`.

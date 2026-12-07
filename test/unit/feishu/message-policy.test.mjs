@@ -9,9 +9,8 @@ import { pathToFileURL } from "node:url";
 const ROOT = path.resolve(import.meta.dirname, "..", "..", "..");
 const policy = await import(pathToFileURL(path.join(ROOT, "dist/feishu/message-policy.mjs")).href);
 
-test("wake policy matches the Owner-approved human and bot matrix", () => {
+test("wake policy treats people and other bots alike and only ignores this bot's own messages", () => {
   const decide = (overrides) => policy.decideWake({
-    senderIsBot: false,
     mentionedBot: false,
     mentionAll: false,
     isGroup: true,
@@ -19,17 +18,16 @@ test("wake policy matches the Owner-approved human and bot matrix", () => {
     ...overrides,
   });
 
-  assert.deepEqual(decide({ isGroup: false }), { wake: true, reason: "human-direct-message" });
-  assert.deepEqual(decide({ mentionedBot: true }), { wake: true, reason: "human-mentioned" });
-  assert.deepEqual(decide({ mentionAll: true }), { wake: true, reason: "human-mentioned" });
-  assert.deepEqual(decide({ noMentionChat: true }), { wake: true, reason: "human-no-mention-chat" });
-  assert.deepEqual(decide({ mentionPolicy: "free" }), { wake: true, reason: "human-no-mention-chat" });
-  assert.deepEqual(decide({}), { wake: false, reason: "human-group-not-mentioned" });
-  assert.deepEqual(decide({ senderIsBot: true, mentionedBot: true }), { wake: true, reason: "bot-exact-mention" });
-  assert.deepEqual(decide({ senderIsBot: true, mentionedBot: true, mentionAll: true }), { wake: false, reason: "bot-not-exactly-mentioned" });
-  assert.deepEqual(decide({ senderIsBot: true, noMentionChat: true }), { wake: false, reason: "bot-not-exactly-mentioned" });
-  assert.deepEqual(decide({ senderIsBot: true, mentionPolicy: "free" }), { wake: false, reason: "bot-not-exactly-mentioned" });
-  assert.deepEqual(decide({ senderIsBot: true, isGroup: false }), { wake: false, reason: "bot-not-exactly-mentioned" });
+  assert.deepEqual(decide({ isGroup: false }), { wake: true, reason: "direct-message" });
+  assert.deepEqual(decide({ mentionedBot: true }), { wake: true, reason: "mentioned" });
+  assert.deepEqual(decide({ mentionAll: true }), { wake: true, reason: "mentioned" });
+  assert.deepEqual(decide({ noMentionChat: true }), { wake: true, reason: "no-mention-chat" });
+  assert.deepEqual(decide({ mentionPolicy: "free" }), { wake: true, reason: "no-mention-chat" });
+  assert.deepEqual(decide({}), { wake: false, reason: "group-not-mentioned" });
+  assert.deepEqual(decide({ mentionPolicy: "require" }), { wake: false, reason: "group-not-mentioned" });
+  for (const self of [{ isGroup: false }, { mentionedBot: true }, { mentionAll: true }, { mentionPolicy: "free" }, { noMentionChat: true }]) {
+    assert.deepEqual(decide({ ...self, fromSelf: true }), { wake: false, reason: "self-message" }, JSON.stringify(self));
+  }
 });
 
 test("channel normalization preserves topic, mention, and bot identity inputs", () => {
@@ -161,7 +159,7 @@ test("message sequence must be a positive safe integer", () => {
   assert.throws(() => policy.createMessageEnvelope({ agent: {}, event, seq: 0 }), /invalid message sequence/);
 });
 
-test("real host channel wiring persists every non-self message and only delivers Owner-approved wake cases", () => {
+test("real host channel wiring wakes other bots like people, persists every non-self message, and never wakes on its own messages", () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-host-wake-matrix-"));
   try {
     const agentId = "cli_wakeMatrix1";
@@ -177,6 +175,14 @@ test("real host channel wiring persists every non-self message and only delivers
       { chatId: "oc_bot_whitelist", chatType: "group", senderId: "cli_otherBot1", messageId: "om_bot_whitelist", content: "bot in whitelist", senderIsBot: true },
       { chatId: "oc_bot_all", chatType: "group", senderId: "cli_otherBot2", messageId: "om_bot_all", content: "bot broadcast", senderIsBot: true, mentionedBot: true, mentionAll: true },
       { chatId: "oc_bot_exact", chatType: "group", senderId: "cli_otherBot3", messageId: "om_bot_exact", content: "bot exact mention", senderIsBot: true, mentionedBot: true },
+      { chatId: "oc_bot_quiet", chatType: "group", senderId: "cli_otherBot4", messageId: "om_bot_quiet", content: "bot without @ in a require chat", senderIsBot: true },
+    ];
+    // This Agent's own bot, in every chat shape that would wake a stranger. It must never wake or reach the Inbox.
+    const selfOpenId = "ou_selfWakeMatrix";
+    const selfMessages = [
+      { chatId: "oc_human_whitelist", chatType: "group", senderId: selfOpenId, messageId: "om_self_whitelist", content: "self in whitelist", senderIsBot: true },
+      { chatId: "oc_human_mention", chatType: "group", senderId: selfOpenId, messageId: "om_self_mention", content: "self mention", senderIsBot: true, mentionedBot: true },
+      { chatId: "oc_human_dm", chatType: "p2p", senderId: selfOpenId, messageId: "om_self_dm", content: "self dm", senderIsBot: true },
     ];
     const preload = path.join(temp, "channel-matrix-package.cjs");
     fs.writeFileSync(preload, `
@@ -225,6 +231,7 @@ const timer = setInterval(() => {
 }, 25);
 `;
     fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, "bot-identity.json"), JSON.stringify({ open_id: selfOpenId, name: "Self" }));
     const agent = {
       agentId,
       name: agentId,
@@ -249,7 +256,7 @@ const timer = setInterval(() => {
         LARKIN_CONFIG_DIR: temp,
         LARKIN_SERVER_ID: "server-wake-matrix",
         LARKIN_AGENTS_CONFIG: JSON.stringify([agent]),
-        HOST_WAKE_SCENARIOS: JSON.stringify(scenarios),
+        HOST_WAKE_SCENARIOS: JSON.stringify([...selfMessages, ...scenarios]),
         HOST_WAKE_INBOX: inboxFile,
         HOST_WAKE_COUNT: String(scenarios.length),
         LARKIN_TEST_DELIVERY_FILE: path.join(temp, "deliveries.ndjson"),
@@ -261,10 +268,13 @@ const timer = setInterval(() => {
 
     const inbox = fs.readFileSync(inboxFile, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
     assert.deepEqual(inbox.map((message) => message.message_id), scenarios.map((message) => message.messageId),
-      "every human/other-bot message must remain visible in the inbox even when it does not wake");
+      "every human/other-bot message must remain visible in the inbox even when it does not wake, and the Agent's own messages never enter it");
     assert.deepEqual(inbox.filter((message) => message.wake === true).map((message) => message.message_id), [
-      "om_human_mention", "om_human_whitelist", "om_human_dm", "om_bot_exact",
+      "om_human_mention", "om_human_whitelist", "om_human_dm", "om_bot_whitelist", "om_bot_all", "om_bot_exact",
     ]);
+    const botFree = inbox.find((message) => message.message_id === "om_bot_whitelist");
+    assert.equal(botFree.sender_type, "agent");
+    assert.equal(botFree.mentions_you, false, "another bot's message without an @ opens no reply card, like a person's");
     const mentionedInboxRow = inbox.find((message) => message.message_id === "om_human_mention");
     assert.equal(mentionedInboxRow.parent_id, "om_quoted_parent");
     assert.equal(mentionedInboxRow.root_id, "om_quoted_root");
@@ -274,13 +284,15 @@ const timer = setInterval(() => {
 
     const delivered = JSON.parse(result.stdout).deliveries;
     assert.deepEqual(delivered.map((message) => message.message_id), [
-      "om_human_mention", "om_human_whitelist", "om_human_dm", "om_bot_exact",
+      "om_human_mention", "om_human_whitelist", "om_human_dm", "om_bot_whitelist", "om_bot_all", "om_bot_exact",
     ], "only directed/allowed messages may cross the RuntimeHost delivery boundary");
 
     const replyContext = JSON.parse(fs.readFileSync(replyFile, "utf8"));
     assert.equal(replyContext.oc_human_quiet, undefined, "unmentioned human group chatter must not replace the reply anchor");
-    assert.equal(replyContext.oc_bot_whitelist, undefined, "the no-mention whitelist must never wake or anchor bot messages");
-    assert.equal(replyContext.oc_bot_all, undefined, "bot @all must never wake or replace the reply anchor");
+    assert.equal(replyContext.oc_bot_quiet, undefined, "another bot without an @ in a require chat must not wake or anchor");
+    assert.equal(replyContext.oc_bot_whitelist.reply_to, "om_bot_whitelist", "a no-@ chat wakes on another bot's message like a person's");
+    assert.equal(replyContext.oc_bot_all.reply_to, "om_bot_all", "another bot's @all wakes like a person's");
+    assert.equal(replyContext.oc_human_whitelist.reply_to, "om_human_whitelist", "the Agent's own message must not replace the reply anchor");
     assert.equal(replyContext.oc_human_mention.reply_to, "om_human_mention");
     assert.equal(replyContext.oc_human_whitelist.reply_to, "om_human_whitelist");
     assert.equal(replyContext.oc_human_dm.reply_to, "om_human_dm");

@@ -74,17 +74,21 @@ export class HostChannelBusiness {
         try {
           const event = normalizeChannelMessage(message);
           this.options.state.updateStatus(agent, { inboundVerifiedAt: this.now().toISOString() });
-          const senderIsBot = message.senderIsBot === true;
+          // Slack Bolt ignoreSelf: only this bot's own messages never wake; other bots follow the
+          // same @ and chat require/free rules as people.
+          const selfOpenId = agent.botOpenId || channel?.botIdentity?.openId || null;
           const decision = decideWake({
-            senderIsBot,
+            fromSelf: Boolean(selfOpenId && message.senderId === selfOpenId),
             mentionedBot: message.mentionedBot === true,
             mentionAll: message.mentionAll === true,
             isGroup: (message.chatType || "group") !== "p2p",
-            mentionPolicy: senderIsBot ? "require" : this.options.mentionPolicy?.(agent.agentId, String(message.chatId || ""))
+            mentionPolicy: this.options.mentionPolicy?.(agent.agentId, String(message.chatId || ""))
               || (Array.isArray(agent.noMentionChats) && agent.noMentionChats.includes(String(message.chatId || "")) ? "free" : "require"),
           });
-          if (!decision.wake) {
-            this.log(`${senderIsBot ? "bot 消息未点名@我" : "群消息未@bot"} → 只入箱不唤醒 agent=${agent.name} chat=${message.chatId}`);
+          if (decision.reason === "self-message") {
+            this.log(`自己发的消息 → 不唤醒 agent=${agent.name} chat=${message.chatId}`);
+          } else if (!decision.wake) {
+            this.log(`群消息未@bot → 只入箱不唤醒 agent=${agent.name} chat=${message.chatId}`);
           }
           void this.options.onMessage(agent, event, { wake: decision.wake });
         } catch (error) { this.log(`channel message 处理失败 agent=${agent.name}: ${messageOf(error)}`); }

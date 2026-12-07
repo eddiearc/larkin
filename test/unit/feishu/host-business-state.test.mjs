@@ -156,7 +156,7 @@ test("inbound, reminder, and restart envelopes retain exact persistence and sequ
   assert.equal(countWakeEnvelopes([JSON.stringify({ wake: true }), "bad", JSON.stringify({ wake: false }), JSON.stringify({ wake: true })]), 2);
 });
 
-test("a person's group message without an @ is marked mentions_you: false, with its content untouched", () => {
+test("a group message without an @, from a person or another bot, is marked mentions_you: false, with its content untouched", () => {
   const projector = new HostEnvelopeProjector(new HostStateProjection(() => memoryStore()), () => {});
   const base = { chat_id: "oc_chat", chat_type: "group", sender_id: "ou_user", content: "hello",
     thread_id: null, _mentioned_bot: false, _mention_all: false, _sender_is_bot: false };
@@ -164,6 +164,7 @@ test("a person's group message without an @ is marked mentions_you: false, with 
     ["a message that woke the Agent", { ...base, message_id: "om_free" }, { anchorReply: true }],
     ["a message inside a topic", { ...base, message_id: "om_topic", thread_id: "omt_t" }, { anchorReply: true }],
     ["a message that did not wake the Agent", { ...base, message_id: "om_quiet" }, { anchorReply: false }],
+    ["another bot's message", { ...base, message_id: "om_bot", _sender_is_bot: true }, { anchorReply: true }],
   ]) {
     const envelope = projector.projectInbound(agent, event, options);
     assert.equal(envelope.mentions_you, false, `${label} is marked as not mentioning the Agent`);
@@ -173,7 +174,7 @@ test("a person's group message without an @ is marked mentions_you: false, with 
     ["an @", { ...base, message_id: "om_at", _mentioned_bot: true }, true],
     ["an @all", { ...base, message_id: "om_all", _mentioned_bot: true, _mention_all: true }, true],
     ["a direct message", { ...base, message_id: "om_dm", chat_type: "p2p" }, undefined],
-    ["another bot's message", { ...base, message_id: "om_bot", _sender_is_bot: true }, undefined],
+    ["another bot's @", { ...base, message_id: "om_bot_at", _sender_is_bot: true, _mentioned_bot: true }, true],
   ]) {
     const envelope = projector.projectInbound(agent, event, { anchorReply: true });
     assert.equal(envelope.mentions_you, expected, `${label} keeps the reply card`);

@@ -22,16 +22,29 @@ function fixture() {
   return { business, messages, receipts, statuses, json, logs };
 }
 
-test("channel message callback preserves Owner wake matrix and normalized event", () => {
+test("channel message callback wakes other bots like people and never wakes on its own messages", () => {
   const f = fixture();
-  const handlers = f.business.handlers(agent);
+  const handlers = f.business.handlers({ ...agent, botOpenId: "ou_self" });
   handlers.message({ chatId: "oc_group", chatType: "group", senderId: "ou_h", messageId: "om_1", content: "quiet" });
   handlers.message({ chatId: "oc_free", chatType: "group", senderId: "ou_h", messageId: "om_2", content: "free" });
   handlers.message({ chatId: "oc_free", chatType: "group", senderId: "cli_other", senderIsBot: true, messageId: "om_3", content: "bot" });
   handlers.message({ chatId: "oc_group", chatType: "group", senderId: "cli_other", senderIsBot: true, mentionedBot: true, messageId: "om_4", content: "@bot" });
-  assert.deepEqual(f.messages.map((item) => item.options.wake), [false, true, false, true]);
-  assert.equal(f.messages[3].event._sender_is_bot, true);
-  assert.deepEqual(f.statuses, Array.from({ length: 4 }, () => ({ inboundVerifiedAt: "2026-07-16T04:00:00.000Z" })));
+  handlers.message({ chatId: "oc_group", chatType: "group", senderId: "cli_other", senderIsBot: true, messageId: "om_5", content: "bot quiet" });
+  handlers.message({ chatId: "oc_free", chatType: "group", senderId: "ou_self", senderIsBot: true, messageId: "om_6", content: "self free" });
+  handlers.message({ chatId: "oc_group", chatType: "group", senderId: "ou_self", senderIsBot: true, mentionedBot: true, messageId: "om_7", content: "self @" });
+  handlers.message({ chatId: "oc_dm", chatType: "p2p", senderId: "ou_self", senderIsBot: true, messageId: "om_8", content: "self dm" });
+  assert.deepEqual(f.messages.map((item) => item.options.wake), [false, true, true, true, false, false, false, false]);
+  assert.equal(f.messages[2].event._sender_is_bot, true);
+  assert.deepEqual(f.statuses, Array.from({ length: 8 }, () => ({ inboundVerifiedAt: "2026-07-16T04:00:00.000Z" })));
+  assert.equal(f.logs.filter((line) => line.startsWith("自己发的消息 → 不唤醒")).length, 3);
+});
+
+test("channel message callback recognises its own messages from the connected channel identity", () => {
+  const f = fixture();
+  const handlers = f.business.handlers(agent, { botIdentity: { openId: "ou_channel_self" } });
+  handlers.message({ chatId: "oc_free", chatType: "group", senderId: "ou_channel_self", senderIsBot: true, messageId: "om_self", content: "self" });
+  handlers.message({ chatId: "oc_free", chatType: "group", senderId: "cli_other", senderIsBot: true, messageId: "om_other", content: "other" });
+  assert.deepEqual(f.messages.map((item) => item.options.wake), [false, true]);
 });
 
 test("channel message callback keeps Feishu topic root_id on the inbound event", () => {

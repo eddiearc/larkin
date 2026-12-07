@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.38
+
+Another bot's message now wakes an Agent under the same rules as a person's, following the Slack Bolt `ignoreSelf` default: only the Agent's own messages are ignored. In a chat set to not require an @, another bot's message wakes the Agent; in a chat that requires an @, it wakes only when it @-s the Agent or @all. Before, another bot's message woke the Agent only when it @-ed the Agent directly, so in a no-@ chat it went only to the Inbox, waited there unhandled and kept the Inbox backlog alert raised. Another bot's group message without an @ is now marked `mentions_you: false` and answered with a command reply, like a person's, and Inbox Audit now reviews chats woken by other bots too and counts an unanswered ask from another bot as a finding. Standing prompt `larkin-standing-v36`, card mode `larkin-standing-v43-card`. No new setting.
+
 ## 0.5.37
 
 Codex subagent calls are now visible. The root thread's `collabAgentToolCall` items (`spawn_agent`, `wait_agent` and the other collab tools) appear as steps in the streaming card; a spawn step is labelled with the first line of its task. Because these are tool steps, the watchdog applies its tool-idle limit while the agent waits on a subagent. The subagent's own commands and output stay out of the card. Each subagent thread's `thread/tokenUsage/updated` totals are converted to deltas and recorded on the message's `agent.turn` span as `larkin.subagent.input_tokens`, `cached_input_tokens`, `output_tokens` and `reasoning_output_tokens`. The root thread's own usage is not counted there.

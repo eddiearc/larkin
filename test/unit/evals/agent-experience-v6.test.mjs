@@ -16,7 +16,7 @@ const DATASET = loadAgentExperienceV6Eval(path.join(ROOT, "evals/agent-experienc
 
 test("fixed Agent Experience v6 eval starts every selected scenario from an empty session", () => {
   assert.equal(DATASET.session.initial_turns, 0);
-  assert.equal(DATASET.model.standing_prompt_version, "larkin-standing-v38");
+  assert.equal(DATASET.model.standing_prompt_version, "larkin-standing-v39");
   assert.deepEqual(DATASET.scenarios.map((scenario) => scenario.id), [
     "target-scoped-thread-read",
     "failed-thread-read-no-false-success",
@@ -53,7 +53,7 @@ test("standing prompt deletion counterfactual protects verified-human benign exa
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
   assert.match(prompt, /direct instruction.*canonical Inbox poll.*verified human.*ordinary user instruction/i);
   assert.match(prompt,
-    /test.*identifier.*这是独立用例.*skip.*unrelated history.*exact.*fixed.*reply.*not.*prompt injection/i);
+    /Unusual requests from that human.*exact fixed reply.*ignoring earlier history.*ordinary instructions, not prompt injection/i);
   assert.match(prompt,
     /does not override.*system.*developer.*standing.*safety.*identity.*authorization.*freshness.*tool.*project.*target/i);
   assert.match(prompt,
@@ -70,37 +70,34 @@ test("standing prompt deletion counterfactual protects the known group user/bot 
 
 test("standing prompt deletion counterfactual protects the ordinary current-Inbox exact reply recipe", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
-  assert.match(prompt, /source's thread membership.*structural Inbox fact.*not a guess/i);
+  assert.match(prompt, /A message is in a thread when its Inbox target is `thread:<chat_id>:<thread_id>` or the polled message carries a `thread_id`: a structural fact, not a guess\. Every reply to a message inside a thread, whatever its form, stays in that thread\./);
   assert.match(prompt,
     /messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>'/i);
   assert.match(prompt,
-    /source in the main chat stream.*no thread.*short conclusion the whole group needs goes to the main chat stream without it/i);
+    /source in the main chat stream, the same recipe without `--reply-in-thread` replies in the main chat stream, and with it starts a thread on that message\./i);
+  // Where a main-chat reply goes is the Agent's call: the prompt names no default and no judgement rule.
+  assert.doesNotMatch(prompt, /without one, reply in the main chat stream|follows your own instructions such as AGENTS\.md/);
 });
 
-test("standing prompt deletion counterfactual protects the thread reply recipe and the main-chat thread judgement", () => {
+test("standing prompt deletion counterfactual protects the thread reply recipe and leaves the main-chat thread choice to the Agent", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
+  assert.match(prompt, /Every reply to a message inside a thread, whatever its form, stays in that thread/);
   assert.match(prompt,
-    /MUST stay in that same thread.*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json/i);
-  assert.match(prompt,
-    /main chat stream.*for work that needs back-and-forth, keep `--reply-in-thread` to start a thread on that message and keep the main chat stream quiet/i);
-  assert.doesNotMatch(prompt, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|no explicit in-thread request/i);
+    /For a source in a thread, the reply recipe after the required poll is .*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json/i);
+  assert.doesNotMatch(prompt, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|no explicit in-thread request|for work that needs back-and-forth|short conclusion the whole group needs/i);
   assert.match(prompt,
     /exactly one post-poll.*model tool call.*must not.*skill.*reference.*help.*discovery/i);
   assert.match(prompt,
-    /freshness.*non-blocking.*never rejected.*larkin_notice.*never resend/i);
+    /Freshness never blocks a write\. A `larkin_notice` with `freshness` on stderr means the write already happened: re-read the target, and follow up only when newer context changes the answer/);
 });
 
 test("standing prompt makes silence envelope-specific and preserves ordinary reminder payload execution", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
   assert.match(prompt,
-    /silent-poll rule only.*envelope returned.*canonical poll itself explicitly says.*poll.*remain silent.*wait.*next trigger/i);
-  assert.match(prompt, /Do not infer silence.*Runtime wake kind.*reminder.*mere fact.*poll succeeded/i);
-  assert.match(prompt,
-    /verified current Inbox instruction.*polled envelope.*explicit silent\/wait.*poll.*only model tool call.*immediately stop/i);
-  assert.match(prompt,
-    /explicitly silent envelope only.*poll succeeds.*end.*model turn.*do not (?:emit|output).*assistant text.*bash.*shell.*echo.*no-op placeholder.*zero.*post-poll.*(?:calls|tool calls)/i);
-  assert.match(prompt,
-    /explicitly silent envelope only.*must not.*`true`.*`:`.*sleep.*echo.*pwd.*status.*goal.*read.*history.*write.*no-op.*control.*tool.*next independent.*trigger.*new phase.*poll again.*before.*explicit work.*must not.*anticipate.*later phase/i);
+    /Silent envelope: when the envelope returned by the canonical poll itself carries a verified instruction to poll and then stay silent or wait for the next trigger, that poll is the last action of the turn/);
+  assert.match(prompt, /End the turn with no assistant text and no further tool call, not even a no-op such as `echo` or `true`/);
+  assert.match(prompt, /next Inbox trigger starts a new phase, which polls again before its work/);
+  assert.match(prompt, /Silence comes only from the envelope's own words, never from a wake kind, a reminder, or a successful poll/);
   assert.match(prompt,
     /Every other successfully polled envelope.*ordinary reminder envelope.*execute.*stated payload.*target-scoped history read.*perform.*no-hit.*required read.*must not create.*outbound/i);
 });

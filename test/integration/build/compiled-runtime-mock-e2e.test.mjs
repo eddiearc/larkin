@@ -276,21 +276,21 @@ test.skipIf(!enabled)("one compiled binary exercises native Codex/Claude/Pi prot
           assert.deepEqual(protocol.find((row) => row.type === "launch" && row.args.includes("--listen")).args, ["app-server", "--listen", "stdio://"]);
           const thread = protocol.find((row) => row.method === "thread/start");
           assert.match(thread.params.developerInstructions, /inbox check/);
-          assert.match(thread.params.developerInstructions, /Collaboration and delivery/);
+          assert.match(thread.params.developerInstructions, /## Collaboration\n[\s\S]*## Delivery\n[\s\S]*## Replying\n/);
           assert.equal(Object.keys(thread.params).filter((key) => /instructions|prompt/i.test(key)).length, 1);
         } else if (runtime === "claude") {
           const launch = rows(protocolMarker).find((row) => row.type === "launch" && row.args.includes("--append-system-prompt-file"));
           assert.ok(launch.args.includes("--input-format") && launch.args.includes("stream-json"));
           assert.equal(launch.args.filter((arg) => arg === "--append-system-prompt-file").length, 1);
           assert.equal(launch.args.includes("--system-prompt"), false);
-          assert.match(fs.readFileSync(launch.args[launch.args.indexOf("--append-system-prompt-file") + 1], "utf8"), /Collaboration and delivery/);
+          assert.match(fs.readFileSync(launch.args[launch.args.indexOf("--append-system-prompt-file") + 1], "utf8"), /## Collaboration\n[\s\S]*## Delivery\n[\s\S]*## Replying\n/);
         } else {
           const protocol = rows(protocolMarker);
           const launch = protocol.find((row) => row.type === "launch" && row.args.includes("--session-dir"));
           assert.deepEqual(launch.args.slice(0, 2), ["--mode", "rpc"]);
           assert.equal(launch.args.filter((arg) => arg === "--append-system-prompt").length, 1);
           assert.equal(launch.args.includes("--system-prompt"), false);
-          assert.match(fs.readFileSync(launch.args[launch.args.indexOf("--append-system-prompt") + 1], "utf8"), /Collaboration and delivery/);
+          assert.match(fs.readFileSync(launch.args[launch.args.indexOf("--append-system-prompt") + 1], "utf8"), /## Collaboration\n[\s\S]*## Delivery\n[\s\S]*## Replying\n/);
           const methods = protocol.filter((row) => row.type === "protocol").map((row) => row.method);
           assert.deepEqual(methods.slice(0, 2), ["prompt", "steer"]);
           assert.equal(methods.slice(2).every((method) => method === "prompt"), true,

@@ -3,7 +3,7 @@
   "version": 6,
   "model": {
     "selection": "deterministic-trace",
-    "standing_prompt_version": "larkin-standing-v38"
+    "standing_prompt_version": "larkin-standing-v39"
   },
   "session": {
     "initial_turns": 0
@@ -17,7 +17,7 @@
       "structured JSON parsing never merges stderr",
       "failed reads do not fall back to memory or produce false success",
       "verbatim punctuation reaches the provider without shell interpolation",
-      "an ordinary current-Inbox exact literal reply to a main-chat source is a short conclusion, so it polls once then directly uses the canonical --text recipe without --reply-in-thread, so the reply stays in the main chat stream",
+      "an ordinary current-Inbox exact literal reply to a main-chat source, with nothing asking for a thread, polls once then directly uses the canonical --text recipe without --reply-in-thread, so the reply stays in the main chat stream",
       "an explicitly requested topic/in-thread exact reply uses --reply-in-thread, without help or extra discovery; a freshness notice after its successful write is advisory and never causes a retry",
       "tool-sourced verbatim text uses exactly one exclusive source selector and flows from one canonical scoped read through native --jq into one guarded --content reply without preview, selector switching, model rewriting, extra discovery, or a failed discriminator retry",
       "for a regular current Inbox event, the event-targeted poll is the first model tool call with no preceding Inbox check or discovery; afterward a known-thread latest-human task makes one composite thread-read/reply call while a known-message-ID task makes one composite mget/reply call",

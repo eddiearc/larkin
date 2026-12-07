@@ -185,7 +185,10 @@ export interface StandingPromptResponse {
   runtime: string;
   replyMode: "card" | "cli";
   version: string;
+  /** Exactly what a new session receives: `blocks.common`, a blank line, then the current mode's block. */
   content: string;
+  blocks: { common: string; cli: string; card: string };
+  versions: { cli: string; card: string };
 }
 
 export type CapabilityKind = "skill" | "subagent" | "plugin" | "mcp";

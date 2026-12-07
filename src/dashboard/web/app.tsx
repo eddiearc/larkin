@@ -778,12 +778,26 @@ function StandingPromptView({ agent }: { agent: DashboardAgent }) {
   useEffect(() => { void load(); }, [load, agent.runtime]);
   if (error) return <EmptyState title="内置指令读取失败" detail={error} />;
   if (!data) return <EmptyState title="读取内置指令…" />;
+  const other = data.replyMode === "card" ? "cli" : "card";
   return <div className="standing-prompt">
-    <div className="section-heading"><div><p>larkin 每次开新会话时自动加给 Agent 的指令，只读。想补充或调整行为，写进 AGENTS.md，两者会同时生效；尽量不要和这里的规则冲突。</p></div><Button onClick={() => void load()}>刷新</Button></div>
-    <div className="capability-detail-badges"><Badge>{data.version}</Badge><Badge>{data.runtime}</Badge><Badge>{data.replyMode === "card" ? "卡片回复" : "命令行回复"}</Badge></div>
-    <div className="workspace-preview" role="region" aria-label="内置指令内容"><pre>{data.content}</pre></div>
+    <div className="section-heading"><div><p>larkin 每次开新会话时自动加给 Agent 的指令，只读。新会话收到的是「通用」加上当前回复模式的专用部分。想补充或调整行为，写进 AGENTS.md，两者会同时生效；尽量不要和这里的规则冲突。</p></div><Button onClick={() => void load()}>刷新</Button></div>
+    <div className="capability-detail-badges"><Badge>{data.version}</Badge><Badge>{data.runtime}</Badge><Badge>当前：{REPLY_MODE_LABELS[data.replyMode]}</Badge></div>
+    <section className="standing-prompt-block">
+      <h4>通用<small>两种回复模式都生效</small></h4>
+      <div className="workspace-preview" role="region" aria-label="通用指令"><pre>{data.blocks.common}</pre></div>
+    </section>
+    <section className="standing-prompt-block">
+      <h4>{REPLY_MODE_LABELS[data.replyMode]}专用<small>当前模式 · {data.versions[data.replyMode]}</small></h4>
+      <div className="workspace-preview" role="region" aria-label={`${REPLY_MODE_LABELS[data.replyMode]}专用指令`}><pre>{data.blocks[data.replyMode]}</pre></div>
+    </section>
+    <details className="standing-prompt-block">
+      <summary>{REPLY_MODE_LABELS[other]}专用<small>当前未使用，点开对照 · {data.versions[other]}</small></summary>
+      <div className="workspace-preview" role="region" aria-label={`${REPLY_MODE_LABELS[other]}专用指令`}><pre>{data.blocks[other]}</pre></div>
+    </details>
   </div>;
 }
+
+const REPLY_MODE_LABELS: Record<StandingPromptResponse["replyMode"], string> = { cli: "命令回复模式", card: "卡片模式" };
 
 const CAPABILITY_KINDS = ["skill", "subagent", "plugin", "mcp"] as const satisfies readonly CapabilityKind[];
 const CAPABILITY_LABELS: Record<CapabilityKind, string> = { skill: "Skill", subagent: "Subagent", plugin: "插件", mcp: "MCP" };

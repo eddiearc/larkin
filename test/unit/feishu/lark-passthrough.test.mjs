@@ -421,9 +421,8 @@ test("standing prompt owns collaboration, delivery, safety, and the sole larkin 
   );
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_platform_contract", runtime: "pi" }).content;
   assert.match(prompt, /inbox check/);
-  assert.match(prompt, /only the Larkin-owned.*never invoke bare `lark-cli`/i);
-  assert.match(prompt, /Never pass `--agent`, `--as user`, `--profile`, or `--config-dir`/i);
-  assert.match(prompt, /missing scope.*error unchanged.*authorize.*do not bypass/i);
+  assert.match(prompt, /Run every Feishu command, IM and docs alike, as `larkin <command>`.*The hard limits: no bare `lark-cli`, and no `--agent`, `--as user`, `--profile`, or `--config-dir`/);
+  assert.match(prompt, /When a command reports a missing scope, relay that error unchanged and ask the user to authorize it/);
   assert.doesNotMatch(prompt, /larkin (?:message|channel|attachment|server|task claim)\b/);
   for (const command of ["docs +create", "docs +update", "docs +fetch"]) {
     assert.match(prompt, new RegExp(`\`larkin ${command.replaceAll("+", "\\+")}\``), command);
@@ -432,7 +431,6 @@ test("standing prompt owns collaboration, delivery, safety, and the sole larkin 
   assert.match(prompt, /docs \+fetch --doc <doc_url_or_token>/);
   assert.match(prompt, /docs \+update --doc <doc_url_or_token> --command <command>/);
   assert.match(prompt, /missing document URL or token is fail-closed/);
-  assert.match(prompt, /If a docs command reports a missing scope, relay that error unchanged/);
   assert.match(prompt, /`larkin` passes every official lark-cli command through; the maps below list the common ones, not the full set\. When unsure whether a command or flag exists, run `larkin <service> --help` and use what it lists\./);
   assert.doesNotMatch(prompt, /Use only the Larkin commands listed here|Do not invent Larkin commands that are absent from this list|absent from this map|only through these|The commands above/);
   assert.match(prompt, /commentary and final_answer.*not visible.*do not count as outbound/i);
@@ -443,7 +441,7 @@ test("standing prompt owns collaboration, delivery, safety, and the sole larkin 
   assert.match(prompt, /multiple external steps.*before the first external or slow step/i);
   assert.match(prompt, /Short work needs no mechanical acknowledgement/i);
   assert.match(prompt, /explicit user-ordered sequence exactly.*fallback early.*repeat.*reorder/i);
-  assert.match(prompt, /one call at a time.*retry.*without duplicate sends.*fallback/i);
+  assert.match(prompt, /one call at a time.*observe it before choosing either a retry of the same approach or a fallback/i);
   assert.match(prompt, /first ordinary failure.*immediate authorized retry.*same user-meaningful phase.*not yet a user-visible blocker/i);
   assert.match(prompt, /adjacent retry silently.*no IM between the failed attempt and its retry/i);
   assert.match(prompt, /explicitly named fallback.*different approach.*strategy change.*blocker-and-next-action IM before invoking/i);
@@ -451,7 +449,7 @@ test("standing prompt owns collaboration, delivery, safety, and the sole larkin 
   assert.match(prompt, /user-meaningful phase.*phase changes.*delay.*user action.*blocker/i);
   assert.match(prompt, /Do not repeat.*report every tool call.*thinking.*credentials.*raw tool output.*internal paths/i);
   assert.match(prompt, /completion.*inability to continue.*user action.*through Larkin.*final_answer alone/i);
-  assert.match(prompt, /irreversible action.*recall.*deletion.*state the intended action and target/i);
+  assert.match(prompt, /irreversible action.*recall.*deletion.*state the intended action and target in your reply\./i);
   assert.match(prompt, /config --help.*never edit config\.json directly/i);
   assert.match(prompt, /One Feishu App ID maps to one Agent/i);
   assert.match(prompt, /only production runtime path.*second runtime.*legacy daemon/i);

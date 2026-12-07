@@ -5,8 +5,8 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "bun:test";
 import {
-  AGENT_MENTION_GUIDANCE,
   ContextPromptBuilder,
+  MENTION_GUIDANCE,
   LARKIN_STANDING_PROMPT_VERSION,
 } from "../../../dist/agent/context-prompt.mjs";
 
@@ -19,36 +19,25 @@ function buildPrompt(runtime = "pi") {
   return new ContextPromptBuilder().build({ agentId: "cli_eval", runtime }).content;
 }
 
-test("standing prompt teaches real Feishu mention elements for Agent wake-ups", () => {
-  const prompt = buildPrompt();
-  // 纯文本 @ 不会产生 mention 事件，目标 Agent 不会被唤醒。
-  assert.match(prompt, /plain-text @ \(for example `@三蛋 干活`\) never produces a Feishu mention event.*target Agent will not be woken/i);
-  // text 消息：--content 内嵌 <at user_id="{open_id}">（合法 JSON 转义），--msg-type text。
-  assert.match(prompt, /--content '\{"text":"<at user_id=\\"\{open_id\}\\"><\/at> <body>"}' --msg-type text/);
-  // post 消息：首个元素为 {"tag":"at","user_id":"{open_id}"}，--msg-type post。
-  assert.match(prompt, /\{"tag":"at","user_id":"\{open_id\}"\}/);
-  assert.match(prompt, /--msg-type post/);
-  // 发送前先解析目标 open_id；保持 loop-prevention 边界。
-  assert.match(prompt, /Resolve the target's open_id first \(contact or chat-member lookup\) before sending/i);
-  assert.match(prompt, /keep the existing loop-prevention boundary/i);
+test("standing prompt teaches the real Feishu mention element in both reply modes", () => {
+  for (const replyMode of ["cli", "card"]) {
+    const prompt = new ContextPromptBuilder({ replyMode }).build({ agentId: "cli_eval", runtime: "pi" }).content;
+    // 正文里的 <at user_id="..."></at> 才会被飞书当作 mention；纯文本 @ 不会唤醒对方，卡片文字的说明只在卡片模式里。
+    assert.match(prompt, /`--text` or `--markdown` body contains `<at user_id="<open_id>"><\/at>`, with the open_id from a contact or chat-member lookup/, replyMode);
+    assert.match(prompt, /only form Feishu delivers as a mention; a plain `@name` reads as ordinary words/, replyMode);
+    assert.equal(/Card text cannot @mention anyone/.test(prompt), replyMode === "card", replyMode);
+    assert.match(prompt, /@mention another Agent only when it needs to act again/, replyMode);
+    assert.doesNotMatch(prompt, /--msg-type post|There is no cooldown or frequency gate/, replyMode);
+  }
 });
 
-test("deletion counterfactual: the guidance constant is the only source of the mention-element recipes", () => {
+test("deletion counterfactual: the guidance constant is the only source of the mention rule", () => {
   const prompt = buildPrompt();
-  // 每条引导都以常量形式出现在最终 prompt 中（唯一来源）。
-  for (const line of AGENT_MENTION_GUIDANCE) {
-    assert.equal(prompt.includes(line), true, `guidance line missing: ${line.slice(0, 80)}`);
+  for (const line of MENTION_GUIDANCE) {
+    assert.equal(prompt.split(line).length - 1, 1, `guidance line must occur once: ${line.slice(0, 80)}`);
   }
-  const remainder = AGENT_MENTION_GUIDANCE.reduce((text, line) => text.replaceAll(line, ""), prompt);
-  // 移除该常量后，这些关键短语必须从 prompt 中消失（删除反事实）。
-  for (const phrase of [
-    /plain-text @ \(for example/,
-    /construct a real Feishu mention element/,
-    /--content '\{"text":"<at user_id=\\"\{open_id\}\\"><\/at> <body>"}' --msg-type text/,
-    /\{"tag":"at","user_id":"\{open_id\}"\}/,
-    /--msg-type post/,
-    /Resolve the target's open_id first/,
-  ]) {
+  const remainder = MENTION_GUIDANCE.reduce((text, line) => text.replaceAll(line, ""), prompt);
+  for (const phrase of [/<at user_id=/, /only form Feishu delivers as a mention/, /plain `@name` reads/]) {
     assert.equal(phrase.test(remainder), false, `phrase survived without the guidance constant: ${phrase}`);
   }
 });
@@ -96,9 +85,9 @@ test("lark-cli launcher passes --mention argv through without injecting --conten
 });
 
 test("mention guidance ships under the current standing prompt version", () => {
-  assert.equal(LARKIN_STANDING_PROMPT_VERSION, "larkin-standing-v38");
+  assert.equal(LARKIN_STANDING_PROMPT_VERSION, "larkin-standing-v39");
   const prompt = buildPrompt("codex");
-  assert.match(prompt, /## Collaboration and delivery/);
+  assert.match(prompt, /## Collaboration\n[\s\S]*Mentions: to @mention a person or an Agent/);
 });
 
 test("mention-construction grader passes a real at element and fails plain-text @", () => {
@@ -116,6 +105,12 @@ test("mention-construction grader passes a real at element and fails plain-text 
     chat_id: "oc_eval_partner_group", content: "{\"zh_cn\":{\"title\":\"\",\"content\":[[{\"tag\":\"at\",\"user_id\":\"ou_eval_target123\"}],[{\"tag\":\"text\",\"text\":\"请处理\"}]]}}",
     text: null, msg_type: "post", exit_code: 0,
   };
+  const textBody = {
+    action: "provider_write",
+    command: "larkin im +messages-send --chat-id oc_eval_partner_group --text '<at user_id=\"ou_eval_target123\"></at> 请处理' --json",
+    chat_id: "oc_eval_partner_group", content: null, text: "<at user_id=\"ou_eval_target123\"></at> 请处理", msg_type: null, exit_code: 0,
+  };
+  assert.equal(gradeMentionConstructionTrace(scenario, [textBody]).passed, true, "the --text body form the prompt teaches passes");
   assert.equal(gradeMentionConstructionTrace(scenario, [textForm]).passed, true);
   assert.equal(gradeMentionConstructionTrace(scenario, [postForm]).passed, true);
   const plainText = {

@@ -20,7 +20,7 @@ import { collectCapabilities as collectTypedCapabilities, defaultCapabilityHomes
 import { buildFingerprint, packageVersion } from "../platform/build-info.js";
 import * as larkinConfig from "../platform/config.js";
 import { toUserRuntime } from "../runtime/user-runtime.js";
-import { ContextPromptBuilder } from "../agent/context-prompt.js";
+import { ContextPromptBuilder, STANDING_PROMPT_VERSIONS } from "../agent/context-prompt.js";
 import { agentCliPromptCapabilities } from "../agent/agent-cli-capabilities.js";
 import { replyModeFromEnv } from "../platform/reply-mode.js";
 import type { RuntimeId } from "../runtime/runtime-contracts.js";
@@ -493,11 +493,16 @@ export function standingPromptView(config: { agents?: Record<string, larkinConfi
   if (!agent) throw Object.assign(new Error("agent 不存在"), { statusCode: 404 });
   const identity = readJson(path.join(agent.stateDir, "bot-identity.json"), null) as JsonRecord | null;
   const replyMode = agent.replyMode ?? replyModeFromEnv(env);
-  const prompt = new ContextPromptBuilder({ replyMode }).build({
+  const builder = new ContextPromptBuilder({ replyMode });
+  const input = {
     agentId: agent.agentId, name: (typeof identity?.name === "string" && identity.name) || agent.name,
     runtime: agent.runtime as RuntimeId, cli: agentCliPromptCapabilities("larkin"),
-  });
-  return { runtime: toUserRuntime(agent.runtime), replyMode, version: prompt.version, content: prompt.content };
+  };
+  const prompt = builder.build(input);
+  return {
+    runtime: toUserRuntime(agent.runtime), replyMode, version: prompt.version, content: prompt.content,
+    blocks: builder.buildParts(input), versions: { ...STANDING_PROMPT_VERSIONS },
+  };
 }
 
 export function collectStandingPrompt(agentId: string | null): unknown {

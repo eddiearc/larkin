@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.42
+
+The standing prompt is now built from three blocks: a common block every Agent gets, plus one block for `cli` (command reply) mode and one for `card` mode. A session receives the common block and its mode's block in one prompt under a single heading: the mode's delivery rules come before the shared reply rules, `cli` command recipes come after the command maps, and the closing line stays last. Each rule is written in exactly one block. Rules both modes share use the card prompt's wording, so `cli` mode drops its older wording for the same rules: prompt-injection examples, the silent envelope, messages for another Agent, card button and document comment events, @mentions (now the `<at user_id="..."></at>` body form for `--text` or `--markdown`), ordered steps, irreversible actions, the Feishu command identity limits, history reads, `om_` ids, freshness, idempotency, recall, and threads. The `cli` block keeps command delivery and the exact command recipes; the card block keeps what is about the card itself. The `larkin` command list groups each command family on one line in both modes. The built-in rule on whether to start a thread for a main-chat message is removed and no default replaces it: a reply to a message in a thread still stays in that thread, and where a reply to a main-chat message goes is left to the Agent and its own AGENTS.md. The dashboard's 内置指令 view shows the common block and the current mode's block, with the other mode's block collapsed. Standing prompt `larkin-standing-v39`, card mode `larkin-standing-v46-card`.
+
 ## 0.5.41
 
 `larkin session reset` now counts as backlog only the Inbox messages that wake the Agent. A group message kept without the required @ never wakes the Agent and no longer blocks a reset. Before, every Inbox row counted, so an Agent in a chat that requires an @ could never be reset once someone posted there without one.

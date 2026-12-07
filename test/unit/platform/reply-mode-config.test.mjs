@@ -83,9 +83,19 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v43-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v36");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v43-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v44-card");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v37");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v44-card");
+});
+
+test("both modes say the command list is the common subset and point to --help", () => {
+  const input = { agentId: APP, runtime: "codex" };
+  for (const replyMode of ["card", "cli"]) {
+    const prompt = new ContextPromptBuilder({ replyMode }).build(input).content;
+    assert.match(prompt, /The commands above are the common ones, not the full set: `larkin` passes every official lark-cli command through/, replyMode);
+    assert.match(prompt, /When unsure whether a command or flag exists, run `larkin <service> --help` first and use what it lists\./, replyMode);
+    assert.doesNotMatch(prompt, /Use only the Larkin commands listed here|Do not invent Larkin commands that are absent from this list/, replyMode);
+  }
 });
 
 test("card prompt drops Feishu reply recipes but keeps the safety boundaries", () => {

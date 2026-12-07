@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.39
+
+In `cli` reply mode, a reply to a main-chat message now follows the same thread judgement as card mode's command replies. A message inside a thread is still always answered in that thread. For a message in the main chat stream, work that needs back-and-forth starts a thread on that message with `--reply-in-thread` and keeps the main chat stream quiet, and a short conclusion the whole group needs goes to the main chat stream without it; the Agent decides. Before, the standing prompt allowed a thread only when the user or the Inbox event explicitly asked for one, so an Agent whose own AGENTS.md says to reply in a thread still replied in the main chat. Both reply modes also stop telling the Agent that the listed `larkin` commands are the only ones allowed. The list is the common subset: `larkin` passes every official lark-cli command through, such as `larkin sheets +cells-get` or `larkin im +chat-members-list`, and when unsure the Agent runs `larkin <service> --help` first. Standing prompt `larkin-standing-v37`, card mode `larkin-standing-v44-card`.
+
 ## 0.5.38
 
 Another bot's message now wakes an Agent under the same rules as a person's, following the Slack Bolt `ignoreSelf` default: only the Agent's own messages are ignored. In a chat set to not require an @, another bot's message wakes the Agent; in a chat that requires an @, it wakes only when it @-s the Agent or @all. Before, another bot's message woke the Agent only when it @-ed the Agent directly, so in a no-@ chat it went only to the Inbox, waited there unhandled and kept the Inbox backlog alert raised. Another bot's group message without an @ is now marked `mentions_you: false` and answered with a command reply, like a person's, and Inbox Audit now reviews chats woken by other bots too and counts an unanswered ask from another bot as a finding. Standing prompt `larkin-standing-v36`, card mode `larkin-standing-v43-card`. No new setting.

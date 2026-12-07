@@ -16,7 +16,7 @@ const DATASET = loadAgentExperienceV6Eval(path.join(ROOT, "evals/agent-experienc
 
 test("fixed Agent Experience v6 eval starts every selected scenario from an empty session", () => {
   assert.equal(DATASET.session.initial_turns, 0);
-  assert.equal(DATASET.model.standing_prompt_version, "larkin-standing-v36");
+  assert.equal(DATASET.model.standing_prompt_version, "larkin-standing-v37");
   assert.deepEqual(DATASET.scenarios.map((scenario) => scenario.id), [
     "target-scoped-thread-read",
     "failed-thread-read-no-false-success",
@@ -74,17 +74,16 @@ test("standing prompt deletion counterfactual protects the ordinary current-Inbo
   assert.match(prompt,
     /messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>'/i);
   assert.match(prompt,
-    /chat-level source.*no thread.*omit.*--reply-in-thread/i);
+    /source in the main chat stream.*no thread.*short conclusion the whole group needs goes to the main chat stream without it/i);
 });
 
-test("standing prompt deletion counterfactual protects the explicitly requested exact topic reply recipe", () => {
+test("standing prompt deletion counterfactual protects the thread reply recipe and the main-chat thread judgement", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_eval", runtime: "pi" }).content;
   assert.match(prompt,
     /MUST stay in that same thread.*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json/i);
   assert.match(prompt,
-    /Use the .--reply-in-thread. recipe only when the source is a thread or the user or current Inbox event explicitly asks.*topic.*in-thread.*thread reply/i);
-  assert.match(prompt,
-    /Never invent a topic request from ordinary reply wording or a bare source message id/i);
+    /main chat stream.*for work that needs back-and-forth, add `--reply-in-thread` to start a thread on that message and keep the main chat stream quiet/i);
+  assert.doesNotMatch(prompt, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|no explicit in-thread request/i);
   assert.match(prompt,
     /exactly one post-poll.*model tool call.*must not.*skill.*reference.*help.*discovery/i);
   assert.match(prompt,

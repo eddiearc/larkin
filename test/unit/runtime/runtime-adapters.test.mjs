@@ -185,7 +185,7 @@ test("context prompt references only the supplied previous session archive", () 
 
 test("default context prompt consumes the Agent CLI manifest", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_test", runtime: "pi" });
-  assert.equal(prompt.version, "larkin-standing-v36");
+  assert.equal(prompt.version, "larkin-standing-v37");
   assert.doesNotMatch(prompt.content, /## Previous session archive/);
   assert.match(prompt.content, /never emit feishu\.cn for a Lark tenant/);
   assert.match(prompt.content, /larkin reminder schedule/);
@@ -212,7 +212,8 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content, /`larkin docs \+create`/);
   assert.match(prompt.content, /`larkin docs \+update`/);
   assert.match(prompt.content, /`larkin docs \+fetch`/);
-  assert.match(prompt.content, /Do not invent Larkin commands that are absent from this list/);
+  assert.match(prompt.content, /The commands above are the common ones, not the full set: `larkin` passes every official lark-cli command through, such as `larkin sheets \+cells-get` or `larkin im \+chat-members-list`\. When unsure whether a command or flag exists, run `larkin <service> --help` first and use what it lists\./);
+  assert.doesNotMatch(prompt.content, /Do not invent Larkin commands that are absent from this list/);
   assert.doesNotMatch(prompt.content, /larkin (?:message|channel|attachment|server|task claim)\b/);
   assert.match(prompt.content, /Only a real Feishu `message_id` beginning with `om_`/);
   assert.match(prompt.content, /`rem_`, `redeliver_`.*synthetic ID must never be replied to/);
@@ -278,11 +279,10 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content, /inner read.*replaces.*separate.*history read/i);
   assert.match(prompt.content, /must not.*unquoted.*substitution.*`eval`.*`echo`.*`2>&1`.*temporary/i);
   assert.match(prompt.content,
-    /source's thread membership.*structural Inbox fact.*not a guess.*MUST stay in that same thread.*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json.*chat-level source.*omit.*--reply-in-thread/i);
+    /source's thread membership.*structural Inbox fact.*not a guess.*MUST stay in that same thread.*messages-reply --message-id <real_om_message_id> --text '<exact_body_as_one_literal_argument>' --reply-in-thread --json.; replace the placeholders only with the real .om_. id returned by that poll and the unchanged exact literal/i);
   assert.match(prompt.content,
-    /chat-level source.*no thread.*main timeline.*omit.*--reply-in-thread/i);
-  assert.match(prompt.content,
-    /Use the .--reply-in-thread. recipe only when the source is a thread or the user or current Inbox event explicitly asks.*topic.*in-thread.*thread reply.*Never invent a topic request from ordinary reply wording or a bare source message id.*thread membership.*thread:.*target.*thread_id.*explicit request.*never from wording alone/i);
+    /source in the main chat stream \(a `chat:` target, no thread\), reply to that message with the same recipe: for work that needs back-and-forth, add `--reply-in-thread` to start a thread on that message and keep the main chat stream quiet; a short conclusion the whole group needs goes to the main chat stream without it\./i);
+  assert.doesNotMatch(prompt.content, /Use the .--reply-in-thread. recipe only when|Never invent a topic request|never from wording alone|no explicit in-thread request/i);
   assert.match(prompt.content,
     /exactly one post-poll.*model tool call.*must not.*skill.*reference.*help.*discovery.*freshness notice.*advisory.*must not cause a duplicate send/i);
   assert.match(prompt.content,

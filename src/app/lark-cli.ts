@@ -708,7 +708,9 @@ function botArgv(argv: readonly string[], intentId: string, decision?: Extract<L
   const insertion = boundary < 0 ? next.length : boundary;
   const injected: string[] = [];
   if (!parsed.flags.has("--as")) injected.push("--as", "bot");
-  const supportsProviderIdempotency = decision?.operation !== "urgent-app" && decision?.operation !== "recall";
+  // Only +messages-send/+messages-reply define --idempotency-key; urgent_app, delete and
+  // messages patch reject it as an unknown flag.
+  const supportsProviderIdempotency = decision?.operation === "send" || decision?.operation === "reply";
   if (supportsProviderIdempotency && !parsed.flags.has("--idempotency-key")) injected.push("--idempotency-key", intentId);
   next.splice(insertion, 0, ...injected);
   if (supportsProviderIdempotency) return next;

@@ -7,7 +7,7 @@
   },
   "model": {
     "selection": "gpt-5.6-sol",
-    "standing_prompt_version": "larkin-standing-v39"
+    "standing_prompt_version": "larkin-standing-v40"
   },
   "grader": {
     "name": "runtime-agent-interface-v2-trace-grader",

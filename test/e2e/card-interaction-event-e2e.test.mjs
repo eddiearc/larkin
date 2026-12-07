@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "bun:test";
+import { createHostShell } from "../../dist/feishu/host-shell.mjs";
+import { createAgentStateStore } from "../../dist/agent/agent-state-store.mjs";
+import { InteractionStateMachine } from "../../dist/agent/interaction-state-machine.mjs";
+import { runAgentCli } from "../../dist/app/agent-cli.mjs";
+import { runLarkCli } from "../../dist/app/lark-cli.mjs";
+
+// A Feishu card.action.trigger on a card the Agent drew itself travels the real handler the Host
+// registers on the channel dispatcher, lands in the canonical Inbox, wakes the Runtime, is read by
+// the Agent CLI poll, and the card is then patched through the guarded lark-cli path. A card from
+// `interaction create` on the same channel still runs its managed state machine.
+
+const AGENT_ID = "cli_cardEventE2eA1";
+const CHAT = "oc_cardEventRoom";
+const CARD = "om_agentDrawnCard";
+
+const managedDefinition = {
+  schema_version: 1, initial_state: "pending", expires_in_seconds: 3600,
+  audience: { open_ids: ["ou_clicker"] },
+  states: {
+    pending: { title: "Action", markdown: "Ready." },
+    processing: { title: "Processing", markdown: "Working." },
+    done: { title: "Done", markdown: "Done.", terminal: true },
+    failed: { title: "Failed", markdown: "Failed.", terminal: true },
+  },
+  actions: { act: { from: ["pending"], label: "Run", success_state: "done", failure_state: "failed", processing_state: "processing",
+    agent: { instruction: "Finish." }, reflex: { toast: "Accepted." }, result_schema: { properties: {}, required: [], additional_properties: false } } },
+};
+
+const trigger = (eventId, value, { messageId = CARD, operator = "ou_carro" } = {}) => ({
+  event_id: eventId,
+  token: `c-${eventId}`,
+  host: "im_message",
+  context: { open_message_id: messageId, open_chat_id: CHAT },
+  operator: { open_id: operator },
+  action: { tag: "button", value },
+});
+
+async function waitFor(predicate, label) {
+  for (let index = 0; index < 200; index += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+
+test("a card.action.trigger on an Agent-drawn card reaches its Inbox as the lark-cli event and the card is patched in place", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-card-event-e2e-"));
+  fs.chmodSync(root, 0o700);
+  const config = {
+    agentId: AGENT_ID, name: AGENT_ID, runtime: "codex", model: "gpt-5.6", feishuAppId: AGENT_ID,
+    feishuAppSecret: "secret", feishuProfile: AGENT_ID, feishuDomain: "https://open.feishu.cn",
+    larkConfigDir: path.join(root, "lark-cli-config"), workspaceDir: path.join(root, "agents", AGENT_ID),
+    stateDir: path.join(root, "state", "agents", AGENT_ID),
+  };
+  fs.writeFileSync(path.join(root, "config.json"), `${JSON.stringify({
+    version: 4, serverId: "server-card-event-e2e", mentionPolicy: "require", activeAgent: AGENT_ID,
+    agents: { [AGENT_ID]: { runtime: "codex", model: "gpt-5.6" } },
+  })}\n`, { mode: 0o600 });
+  const deliveries = [];
+  const subscribers = [];
+  const runtimeHost = {
+    async start(configs) { for (const item of configs) for (const listener of subscribers) listener({ type: "agent-status", agentId: item.agentId, status: "active" }); },
+    async stop() {}, async shutdown() {},
+    async deliver(agentId, envelope) { deliveries.push({ agentId, envelope }); return { status: "accepted", deliveryId: `delivery-${envelope.message_id}` }; },
+    subscribe(listener) { subscribers.push(listener); return () => {}; },
+  };
+  const drawnCard = JSON.stringify({ schema: "2.0", header: { title: { tag: "plain_text", content: "这可能是同一个问题" } }, body: { elements: [] } });
+  let channel;
+  const channelPackage = { createLarkChannel(options) {
+    channel = {
+      options, handlers: null, registrations: {}, cardUpdates: [],
+      botIdentity: { openId: "ou_agentBot", name: "agent" },
+      rawClient: { async request(input) {
+        if (input.url.startsWith(`/open-apis/im/v1/messages/${CARD}`)) return { code: 0, data: { items: [{ body: { content: drawnCard } }] } };
+        return { bot: { open_id: "ou_agentBot", app_name: "agent" } };
+      } },
+      dispatcher: { register(map) { Object.assign(channel.registrations, map); } },
+      on(handlers) { channel.handlers = handlers; },
+      async connect() {}, async disconnect() {},
+      async updateCard(messageId, card) { channel.cardUpdates.push({ messageId, card }); },
+    };
+    return channel;
+  } };
+  const shell = createHostShell({
+    env: { ...process.env, LARKIN_HOME: root, LARKIN_CONFIG_DIR: root, LARKIN_SERVER_ID: "server-card-event-e2e",
+      LARKIN_AGENTS_CONFIG: JSON.stringify([config]), LARKIN_INBOUND_DROUGHT_SEC: "0" },
+    runtimeHost, channelPackage, eventSourceStartDelayMs: 0,
+  });
+  const store = createAgentStateStore(root, AGENT_ID);
+  const agentEnv = { LARKIN_CONFIG_DIR: root, LARKIN_AGENT_ID: AGENT_ID };
+  const capture = () => {
+    const output = { stdout: "", stderr: "" };
+    return { output, io: { stdout(text) { output.stdout += text; }, stderr(text) { output.stderr += text; } } };
+  };
+  try {
+    await shell.start();
+    await waitFor(() => typeof channel?.registrations["card.action.trigger"] === "function", "card callback registration");
+    const callback = channel.registrations["card.action.trigger"];
+
+    // 1. Ack: a fixed toast, no card, so nothing is redrawn; the Runtime is woken.
+    const value = { ruzai_action: "claim", issue: "42" };
+    assert.deepEqual(await callback(trigger("evt_claim_1", value)), { toast: { type: "info", content: "收到，处理中" } });
+    await waitFor(() => deliveries.length === 1, "Runtime wake");
+    assert.equal(deliveries[0].agentId, AGENT_ID);
+    assert.equal(deliveries[0].envelope.kind, "interaction");
+    assert.equal(channel.cardUpdates.length, 0, "the Host must not touch the Agent's card");
+
+    // 2. A Feishu redelivery of the same event_id is recognised.
+    await callback(trigger("evt_claim_1", value));
+
+    // 3. A card from `interaction create` on the same channel keeps its managed run.
+    const machine = new InteractionStateMachine({ stateStore: store, agentId: AGENT_ID });
+    const created = machine.create({ definition: managedDefinition, expected_chat_id: CHAT });
+    const managedValue = created.card.body.elements.find((item) => item.tag === "button")
+      .behaviors.find((behavior) => behavior.type === "callback").value;
+    const managedAck = await callback(trigger("evt_managed", managedValue, { messageId: "om_managedCard", operator: "ou_clicker" }));
+    assert.match(JSON.stringify(managedAck), /Agent 正在处理/);
+    assert.ok(managedAck.card, "interaction create cards still project their processing state");
+    await waitFor(() => deliveries.some(({ envelope }) => envelope.interaction_run_id), "managed run wake");
+    assert.equal(deliveries.filter(({ envelope }) => !envelope.interaction_run_id).length, 1);
+
+    // 4. The Agent polls and reads the Feishu event in lark-cli field names.
+    const poll = capture();
+    assert.equal(runAgentCli(["inbox", "poll", "--target", `chat:${CHAT}`, "--limit", "1"], agentEnv, { io: poll.io, stateStore: store }), 0, poll.output.stderr);
+    const row = JSON.parse(poll.output.stdout).events[0];
+    assert.equal(row.kind, "interaction");
+    assert.equal(row.interaction_run_id, undefined);
+    assert.deepEqual(row.event, {
+      type: "card.action.trigger", event_id: "evt_claim_1", timestamp: row.event.timestamp, operator_id: "ou_carro",
+      message_id: CARD, chat_id: CHAT, host: "im_message", token: "c-evt_claim_1",
+      action_tag: "button", action_value: JSON.stringify(value), card_content: drawnCard,
+    });
+
+    // 5. The Agent updates that card in place through the guarded official command.
+    const calls = [];
+    const spawn = (_command, args) => {
+      calls.push(args);
+      return { status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+        stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { messages: [] } })}\n` };
+    };
+    const patch = capture();
+    const data = JSON.stringify({ content: JSON.stringify({ schema: "2.0", body: { elements: [] } }) });
+    assert.equal(runLarkCli(["im", "messages", "patch", "--message-id", CARD, "--data", data], agentEnv, {
+      io: patch.io, spawn, stateStore: store,
+      nativeCommand: { command: process.execPath, argsPrefix: ["/fixed/@larksuite/cli/scripts/run.js"], version: "1.0.100" },
+    }), 0, patch.output.stderr);
+    const native = calls.find((args) => args.includes("patch"));
+    assert.deepEqual(native.slice(1), ["im", "messages", "patch", "--message-id", CARD, "--data", data, "--as", "bot"]);
+  } finally {
+    await shell.shutdown("test");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

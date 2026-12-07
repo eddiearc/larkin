@@ -85,7 +85,7 @@ test("lark-cli launcher passes --mention argv through without injecting --conten
 });
 
 test("mention guidance ships under the current standing prompt version", () => {
-  assert.equal(LARKIN_STANDING_PROMPT_VERSION, "larkin-standing-v39");
+  assert.equal(LARKIN_STANDING_PROMPT_VERSION, "larkin-standing-v40");
   const prompt = buildPrompt("codex");
   assert.match(prompt, /## Collaboration\n[\s\S]*Mentions: to @mention a person or an Agent/);
 });

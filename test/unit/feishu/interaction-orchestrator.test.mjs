@@ -355,3 +355,81 @@ test("unauthorized and callback-without-event-id fail closed without a run or su
     assert.equal(f.machine.snapshot().runs.length, 0);
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
+
+function eventFixture(rawClient) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-interaction-event-"));
+  const agent = { agentId: "cli_hostInteractionEvt1", name: "event-host" };
+  const stateStore = stateModule.createAgentStateStore(root, agent.agentId);
+  const deliveries = [];
+  const orchestrator = new orchestratorModule.HostInteractionOrchestrator({
+    agents: [agent], stateStore: () => stateStore,
+    deliveryTarget: { async deliver(agentId, envelope) { deliveries.push({ agentId, envelope }); return { status: "accepted" }; } },
+    channelFor: () => ({ async updateCard() {}, ...(rawClient ? { rawClient } : {}) }),
+  });
+  const press = (eventId, action, raw = {}) => orchestrator.handleCardAction(agent, {
+    messageId: "om_agentCard", chatId: "oc_agentRoom", operator: { openId: "ou_presser" },
+    action, raw: { header: { event_id: eventId, create_time: "1765094400000" }, host: "im_message", token: "c-token", ...raw },
+  });
+  return { root, agent, stateStore, deliveries, press, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+test("a press on any Agent card becomes one Inbox row carrying the lark-cli card.action.trigger fields", async () => {
+  const requests = [];
+  const card = JSON.stringify({ schema: "2.0", body: { elements: [] } });
+  const f = eventFixture({ async request(input) { requests.push(input); return { code: 0, data: { items: [{ body: { content: card } }] } }; } });
+  try {
+    const value = { ruzai_action: "claim", issue: "42" };
+    const response = await f.press("evt_any_1", { tag: "button", value, name: "claim_btn" });
+    assert.deepEqual(response, { toast: { type: "info", content: "收到，处理中" } }, "the ack is a fixed toast and never a card");
+    assert.deepEqual(requests, [{ url: "/open-apis/im/v1/messages/om_agentCard?card_msg_content_type=user_card_content", method: "GET" }]);
+    await settle();
+    assert.equal(f.deliveries.length, 1);
+    const row = f.stateStore.readNdjson("inbox")[0];
+    assert.equal(row.kind, "interaction");
+    assert.equal(row.message_id, "interaction_evt_any_1");
+    assert.equal(row.target, "chat:oc_agentRoom");
+    assert.equal(row.wake, true);
+    assert.equal(row.interaction_run_id, undefined);
+    assert.deepEqual(row.event, {
+      type: "card.action.trigger", event_id: "evt_any_1", timestamp: "1765094400000", operator_id: "ou_presser",
+      message_id: "om_agentCard", chat_id: "oc_agentRoom", host: "im_message", token: "c-token",
+      action_tag: "button", action_value: JSON.stringify(value), action_name: "claim_btn", card_content: card,
+    });
+    assert.equal(f.stateStore.resolveInboxMessageTarget("om_agentCard"), "chat:oc_agentRoom", "the card is a writable anchor for im messages patch");
+
+    await f.press("evt_any_1", { tag: "button", value, name: "claim_btn" });
+    await settle();
+    assert.equal(f.deliveries.length, 1, "a Feishu redelivery of the same event_id is recognised");
+    await f.press("evt_any_2", { tag: "button", value, name: "claim_btn" });
+    await settle();
+    assert.equal(f.deliveries.length, 2, "a new press of the same button is a new event for the Agent to judge");
+  } finally { f.cleanup(); }
+});
+
+test("select, form, and checker interactions keep their lark-cli field shapes", async () => {
+  const f = eventFixture({ async request() { throw new Error("403"); } });
+  try {
+    await f.press("evt_multi", { tag: "multi_select_person", value: {} }, { action: { options: ["ou_a", "ou_b"] } });
+    await f.press("evt_form", { tag: "button", value: { submit: true }, formValue: { title: "Bug", level: "P2" } });
+    await f.press("evt_checker", { tag: "checker", value: {} }, { action: { checked: true } });
+    await f.press("evt_date", { tag: "date_picker", value: {}, option: "2026-12-08 +0800" }, { action: { timezone: "Asia/Shanghai" } });
+    const events = Object.fromEntries(f.stateStore.readNdjson("inbox").map((row) => [row.event.event_id, row.event]));
+    assert.equal(events.evt_multi.options, "ou_a,ou_b");
+    assert.equal(events.evt_form.form_value, JSON.stringify({ title: "Bug", level: "P2" }));
+    assert.equal(events.evt_checker.checked, true);
+    assert.equal(events.evt_date.option, "2026-12-08 +0800");
+    assert.equal(events.evt_date.timezone, "Asia/Shanghai");
+    assert.equal(events.evt_multi.card_content, "", "a failed card lookup leaves card_content empty");
+  } finally { f.cleanup(); }
+});
+
+test("a press without an event_id is refused before the Inbox", async () => {
+  const f = eventFixture();
+  try {
+    const response = await f.press(undefined, { tag: "button", value: {} }, { header: {} });
+    assert.equal(response.toast.type, "error");
+    assert.equal(f.stateStore.readNdjson("inbox").length, 0);
+  } finally { f.cleanup(); }
+});

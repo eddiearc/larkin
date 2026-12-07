@@ -13,7 +13,10 @@ interface CardActionEvent {
   raw?: unknown;
 }
 interface DeliveryTarget { deliver(agentId: string, envelope: object): Promise<{ status?: string; reason?: string }> | { status?: string; reason?: string } }
-interface CardChannel { updateCard(messageId: string, card: object): Promise<void> }
+interface CardChannel {
+  updateCard(messageId: string, card: object): Promise<void>;
+  rawClient?: { request(input: { url: string; method: string }): Promise<unknown> } | null;
+}
 
 export interface InteractionOrchestratorOptions {
   agents: InteractionAgent[];
@@ -123,7 +126,16 @@ export class HostInteractionOrchestrator {
     }
   }
 
+  /**
+   * Every card.action.trigger on a card this Agent sent, from any component. A value with
+   * `interaction_ref` is a card from `interaction create` and keeps its managed run below. Any
+   * other press becomes one waking Inbox row whose `event` is the Feishu event in the field names
+   * of `lark-cli event consume card.action.trigger`, deduplicated by event_id. The ack is a fixed
+   * toast and never a card, so the card stays as the Agent drew it until it runs
+   * `im messages patch`; the card is pinned as the Agent's write anchor for that guarded patch.
+   */
   async handleCardAction(agent: InteractionAgent, event: CardActionEvent): Promise<Record<string, unknown>> {
+    if (!isRecord(event.action.value) || typeof event.action.value.interaction_ref !== "string") return this.handleEvent(agent, event);
     const deadline = this.now() + 2_700;
     const machine = this.machine(agent);
     try {
@@ -160,6 +172,78 @@ export class HostInteractionOrchestrator {
         ? reason : "interaction service is temporarily unavailable";
       return { toast: { type: "error", content: `无法受理：${safeReason}` } };
     }
+  }
+
+  private async handleEvent(agent: InteractionAgent, event: CardActionEvent): Promise<Record<string, unknown>> {
+    const ack = { toast: { type: "info", content: "收到，处理中" } };
+    const raw = isRecord(event.raw) ? event.raw : {};
+    const rawAction = isRecord(raw.action) ? raw.action : {};
+    const header = isRecord(raw.header) ? raw.header : {};
+    const eventId = rawEventId(event.raw);
+    if (!eventId) {
+      this.log(`interaction 事件缺少 event_id agent=${agent.name}`);
+      return { toast: { type: "error", content: "无法受理：card callback event_id is missing" } };
+    }
+    const json = (value: unknown): string | undefined => value === undefined ? undefined : typeof value === "string" ? value : JSON.stringify(value);
+    const fields: Record<string, unknown> = {
+      type: "card.action.trigger",
+      event_id: eventId,
+      timestamp: json(header.create_time ?? raw.create_time) ?? String(this.now()),
+      operator_id: event.operator.openId,
+      message_id: event.messageId,
+      chat_id: event.chatId,
+      host: raw.host,
+      token: raw.token,
+      action_tag: event.action.tag,
+      action_value: json(event.action.value),
+      action_name: event.action.name,
+      form_value: json(event.action.formValue),
+      input_value: rawAction.input_value,
+      option: event.action.option,
+      options: Array.isArray(rawAction.options) ? rawAction.options.join(",") : rawAction.options,
+      checked: rawAction.checked,
+      timezone: rawAction.timezone,
+      card_content: await this.cardContent(agent, event.messageId),
+    };
+    const envelope = {
+      kind: "interaction",
+      message_id: `interaction_${eventId}`,
+      wake: true,
+      chat_id: event.chatId,
+      sender_id: event.operator.openId,
+      sender_type: "human",
+      event: Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined && value !== null)),
+    };
+    try {
+      const store = this.options.stateStore(agent);
+      store.bindInboxDeliveryAnchor(event.messageId, `chat:${event.chatId}`);
+      if (store.prepareInboxDelivery(envelope) !== "appended") return ack;
+    } catch (error) {
+      this.log(`interaction 入箱失败 agent=${agent.name}: ${errorMessage(error)}`);
+      return { toast: { type: "error", content: "暂时无法受理，请稍后重试。" } };
+    }
+    void Promise.resolve()
+      .then(() => this.options.deliveryTarget.deliver(agent.agentId, envelope))
+      .catch((error) => this.log(`interaction Runtime 投递失败（Inbox 已保留） agent=${agent.name}: ${errorMessage(error)}`));
+    return ack;
+  }
+
+  /** The card JSON as sent, like lark-cli's `card_content`; empty when the lookup fails or is slow. */
+  private async cardContent(agent: InteractionAgent, messageId: string): Promise<string> {
+    const client = this.options.channelFor(agent)?.rawClient;
+    if (!client) return "";
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const response = await Promise.race([
+        client.request({ url: `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}?card_msg_content_type=user_card_content`, method: "GET" }),
+        new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), 1_500); }),
+      ]);
+      const data = isRecord(response) && isRecord(response.data) ? response.data : null;
+      const item = data && Array.isArray(data.items) && isRecord(data.items[0]) ? data.items[0] : null;
+      const body = item && isRecord(item.body) ? item.body : null;
+      return typeof body?.content === "string" ? body.content : "";
+    } catch { return ""; }
+    finally { if (timer) clearTimeout(timer); }
   }
 
   async flushPending(agent: InteractionAgent): Promise<void> {

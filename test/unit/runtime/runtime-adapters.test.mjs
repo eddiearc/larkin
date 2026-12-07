@@ -185,7 +185,7 @@ test("context prompt references only the supplied previous session archive", () 
 
 test("default context prompt consumes the Agent CLI manifest", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_test", runtime: "pi" });
-  assert.equal(prompt.version, "larkin-standing-v39");
+  assert.equal(prompt.version, "larkin-standing-v40");
   assert.doesNotMatch(prompt.content, /## Previous session archive/);
   assert.match(prompt.content, /never emit feishu\.cn for a Lark tenant/);
   assert.match(prompt.content, /larkin reminder schedule/);
@@ -199,7 +199,8 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content, /kind=document_comment/);
   assert.match(prompt.content, /kind=document_comment is a comment on a cloud document, answered only with `larkin comment reply --message-id <doc_comment_message_id> --text '<reply_text>' --json` using its exact message_id; Larkin binds the document, comment, and Bot identity/);
   assert.doesNotMatch(prompt.content, /document_comment is a verified explicit @/);
-  assert.match(prompt.content, /kind=interaction is a card button press.*Only a successful resolve completes the action/);
+  assert.match(prompt.content, /kind=interaction is a Feishu card interaction \(card\.action\.trigger\).*`lark-cli event consume card\.action\.trigger`.*`im messages patch --message-id <event\.message_id>`.*`larkin interaction callback-status` reports verified-effective/);
+  assert.match(prompt.content, /also carries interaction_run_id comes from a card made by `interaction create`.*Only a successful resolve completes the action/);
   assert.match(prompt.content, /Run every Feishu command, IM and docs alike, as `larkin <command>`/);
   assert.match(prompt.content, /no bare `lark-cli`/);
   assert.match(prompt.content, /larkin profile show/);

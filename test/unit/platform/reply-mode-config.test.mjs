@@ -83,9 +83,9 @@ test("an Agent's own reply mode overrides the global one and survives a global c
 test("a per-session reply mode overrides the prompt builder default", () => {
   const builder = new ContextPromptBuilder({ replyMode: "card" });
   const input = { agentId: APP, runtime: "codex" };
-  assert.equal(builder.build(input).version, "larkin-standing-v46-card");
-  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v39");
-  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v46-card");
+  assert.equal(builder.build(input).version, "larkin-standing-v47-card");
+  assert.equal(builder.build({ ...input, replyMode: "cli" }).version, "larkin-standing-v40");
+  assert.equal(new ContextPromptBuilder().build({ ...input, replyMode: "card" }).version, "larkin-standing-v47-card");
 });
 
 test("both modes say once that the command maps are the common subset and point to --help", () => {

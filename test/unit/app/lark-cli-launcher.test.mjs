@@ -329,6 +329,52 @@ test("only send and reply get --idempotency-key; card patch, recall, and urgent-
   }
 });
 
+test("a message this Agent sent can be patched in place; others' and failed sends cannot", () => {
+  const sent = (messageId, chatId) => ({ status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+    stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { message_id: messageId, chat_id: chatId } })}\n` });
+  const patched = { status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+    stdout: `${JSON.stringify({ ok: true, identity: "bot", data: {} })}\n` };
+  const card = JSON.stringify({ schema: "2.0", body: { elements: [] } });
+  const patchArgv = (messageId) => ["im", "messages", "patch", "--message-id", messageId, "--data", JSON.stringify({ content: card })];
+  const patchCalls = (f) => f.calls.filter((call) => call.args[2] === "messages" && call.args[3] === "patch");
+  const own = fixture();
+  const other = fixture();
+  try {
+    own.setWriteResult(sent("om_own_card", "oc_own_room"));
+    const send = own.run(["im", "+messages-send", "--chat-id", "oc_own_room", "--msg-type", "interactive", "--content", card]);
+    assert.equal(send.code, 0, send.stderr);
+    own.setWriteResult(patched);
+    const patchOwn = own.run(patchArgv("om_own_card"));
+    assert.equal(patchOwn.code, 0, patchOwn.stderr);
+    assert.equal(patchCalls(own).length, 1, "the Agent's own sent card is patchable");
+
+    own.store.appendNdjson("inbox", { message_id: "om_user_question", chat_id: "oc_own_room", content: "question" });
+    own.store.pollInbox({ target: "chat:oc_own_room", limit: 1 });
+    own.setWriteResult(sent("om_own_reply_card", "oc_own_room"));
+    const reply = own.run(["im", "+messages-reply", "--message-id", "om_user_question", "--msg-type", "interactive", "--content", card]);
+    assert.equal(reply.code, 0, reply.stderr);
+    own.setWriteResult(patched);
+    assert.equal(own.run(patchArgv("om_own_reply_card")).code, 0, "the Agent's own reply card is patchable");
+    assert.equal(patchCalls(own).length, 2);
+
+    own.setWriteResult({ status: 1, signal: null, output: [], pid: 1, error: undefined, stdout: "", stderr: "provider failed\n" });
+    own.run(["im", "+messages-send", "--chat-id", "oc_own_room", "--text", "lost"]);
+    const unseen = own.run(patchArgv("om_never_seen"));
+    assert.equal(unseen.code, 2);
+    assert.match(unseen.stderr, /Inbox 记录里没有 om_never_seen/);
+    assert.equal(patchCalls(own).length, 2, "a message the Agent neither received nor sent stays unpatchable");
+
+    other.setWriteResult(patched);
+    const foreign = other.run(patchArgv("om_own_card"));
+    assert.equal(foreign.code, 2, "another Agent's sent card is not this Agent's anchor");
+    assert.match(foreign.stderr, /Inbox 记录里没有 om_own_card/);
+    assert.equal(patchCalls(other).length, 0);
+  } finally {
+    fs.rmSync(own.root, { recursive: true, force: true });
+    fs.rmSync(other.root, { recursive: true, force: true });
+  }
+});
+
 test("guarded IM bodies normalize literal escaped newlines and tabs before provider delivery", () => {
   const f = fixture();
   try {

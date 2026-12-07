@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.45
+
+An Agent can now update a card it sent itself. A message the Agent sends through Larkin with `im +messages-send` or `+messages-reply` is recorded as one of its write anchors, the same anchor an interacted card gets in 0.5.44. A later `larkin im messages patch --message-id <that message>` therefore passes the guarded write check. Before, the check accepted only messages in the Agent's Inbox records, so patching the Agent's own card failed with 「本 Agent 的 Inbox 记录里没有 om_…」. A message the Agent neither received nor sent is still refused, and so is another Agent's message. Write anchors are capped at 4096 per Agent: the oldest are dropped first, except any a reminder still uses. Feishu only allows a message to be updated within 14 days of sending anyway.
+
 ## 0.5.44
 
 A Feishu card interaction (`card.action.trigger`) on any card an Agent sent now reaches that Agent, whatever the component: button, select, person picker, form, checker, or date picker. Larkin answers within the callback deadline with the toast 「收到，处理中」 and no card, so the card stays as the Agent drew it. It writes one waking Inbox message with `kind=interaction` whose `event` holds the event under the field names of `lark-cli event consume card.action.trigger`: `event_id`, `timestamp`, `operator_id`, `message_id`, `chat_id`, `host`, `token`, `action_tag`, `action_value`, `action_name`, `form_value`, `input_value`, `option`, `options`, `checked`, `timezone`, and `card_content`. `card_content` is the card JSON as sent, fetched once and left empty when that fails. A Feishu redelivery of the same `event_id` is recognised. The card is recorded as the Agent's write anchor, so the Agent updates it with `larkin im messages patch --message-id <event.message_id>`. Cards from `interaction create` (a value with `interaction_ref`) keep their managed run and get/resolve flow unchanged. Standing prompt `larkin-standing-v40`, card mode `larkin-standing-v47-card`.

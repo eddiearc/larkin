@@ -579,6 +579,29 @@ test("polling a batch retains every reminder context until each is cleared", asy
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test("delivery anchors stay bounded and keep the anchors a reminder context still uses", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-state-anchor-bound-"));
+  try {
+    const { createAgentStateStore } = await import(moduleUrl);
+    const store = createAgentStateStore(root, "cli_anchorBoundA1");
+    store.bindInboxDeliveryAnchor("om_reminder_anchor", "chat:oc_anchor_room");
+    store.appendNdjson("inbox", { kind: "reminder", message_id: "rem_anchor_bound", target: "runtime:reminder",
+      reminderId: "reminder-anchor", deliveryTarget: "chat:oc_anchor_room", deliveryAnchor: "om_reminder_anchor", content: "fire" });
+    store.pollInbox({ target: "runtime:reminder", limit: 1 });
+    const state = JSON.parse(fs.readFileSync(store.paths.inboxState, "utf8"));
+    for (let index = 0; index < 4_096; index += 1) state.delivery_anchors[`om_sent_${index}`] = { target: "chat:oc_anchor_room" };
+    fs.writeFileSync(store.paths.inboxState, JSON.stringify(state));
+    store.bindInboxDeliveryAnchor("om_sent_newest", "chat:oc_anchor_room");
+    const anchors = JSON.parse(fs.readFileSync(store.paths.inboxState, "utf8")).delivery_anchors;
+    assert.equal(Object.keys(anchors).length, 4_096);
+    assert.equal(store.resolveInboxMessageTarget("om_reminder_anchor"), "chat:oc_anchor_room", "a reminder's anchor is never evicted");
+    assert.equal(store.resolveInboxMessageTarget("om_sent_newest"), "chat:oc_anchor_room");
+    assert.equal(anchors.om_sent_0, undefined, "the oldest unreferenced anchors are dropped first");
+    assert.equal(anchors.om_sent_1, undefined);
+    assert.ok(anchors.om_sent_2);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("recurring reminder contexts are keyed by occurrence and clear one occurrence at a time", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-state-recurring-reminder-context-"));
   try {

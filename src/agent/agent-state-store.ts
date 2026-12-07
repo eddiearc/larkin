@@ -16,6 +16,7 @@ const JSON_KEYS: ReadonlySet<string> = new Set([
 ]);
 const NDJSON_KEYS: ReadonlySet<string> = new Set(["conversation", "inbox"]);
 const INBOX_LOCK_TIMEOUT_MS = 2_000;
+const MAX_DELIVERY_ANCHORS = 4_096;
 const INBOX_MALFORMED_LOCK_GRACE_MS = 5_000;
 const INBOX_LOCK_OWNER_FILE = "owner.json";
 
@@ -1202,7 +1203,11 @@ export class AgentStateStore {
     return this.pollInbox<T>(hooks).envelopes;
   }
 
-  /** Pin a fired reminder's user-facing anchor outside the bounded message index. */
+  /**
+   * Pin a message this Agent may write to outside the bounded message index: a fired reminder's
+   * user-facing anchor, a card someone interacted with, or a message the Agent sent. Past 4096
+   * anchors the oldest are dropped, except those a reminder context still references.
+   */
   bindInboxDeliveryAnchor(messageId: string, target: string): void {
     if (typeof messageId !== "string" || !messageId) throw new Error("Inbox delivery anchor requires message_id");
     const validAnchor = target.startsWith("document-comment:")
@@ -1217,7 +1222,19 @@ export class AgentStateStore {
     this.withInboxLock(file, () => {
       const state = this.inboxState();
       state.delivery_anchors ??= {};
+      delete state.delivery_anchors[messageId];
       state.delivery_anchors[messageId] = { target: canonicalTarget };
+      const anchors = Object.keys(state.delivery_anchors);
+      if (anchors.length > MAX_DELIVERY_ANCHORS) {
+        const referenced = new Set((state.reminder_contexts ?? []).flatMap((context) => context.delivery_anchor ? [context.delivery_anchor] : []));
+        let excess = anchors.length - MAX_DELIVERY_ANCHORS;
+        for (const anchor of anchors) {
+          if (excess <= 0) break;
+          if (referenced.has(anchor) || anchor === messageId) continue;
+          delete state.delivery_anchors[anchor];
+          excess -= 1;
+        }
+      }
       this.writeJson("inboxState", state);
     });
   }

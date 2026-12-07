@@ -1294,6 +1294,12 @@ export function runLarkCli(
       }
       io.stderr(`lark-cli: reminder delivery audit failed: ${error instanceof Error ? error.message : String(error)}\n`);
     }
+    // A message this Agent sent is one it may update in place with `im messages patch`; pin it as
+    // a write anchor the same way an interacted card is pinned.
+    if (committedWrite && writeMessage && (decision.operation === "send" || decision.operation === "reply")) {
+      try { store.bindInboxDeliveryAnchor(writeMessage.message_id, deliveryTarget); }
+      catch (error) { io.stderr(`lark-cli: sent message anchor failed: ${error instanceof Error ? error.message : String(error)}\n`); }
+    }
     const duplicate = memo.duplicate;
     const code = duplicate ? emitDuplicatedWrite(write, io, { target: targetKey }) : emitNativeResult(write, io);
     if (code === 0) emitSoftFreshnessNotice(target, targetKey, seen, writeMessage?.message_id, privateEnv, io, nativeDependencies, store);

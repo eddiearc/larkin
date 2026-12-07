@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.37
+
+Codex subagent calls are now visible. The root thread's `collabAgentToolCall` items (`spawn_agent`, `wait_agent` and the other collab tools) appear as steps in the streaming card; a spawn step is labelled with the first line of its task. Because these are tool steps, the watchdog applies its tool-idle limit while the agent waits on a subagent. The subagent's own commands and output stay out of the card. Each subagent thread's `thread/tokenUsage/updated` totals are converted to deltas and recorded on the message's `agent.turn` span as `larkin.subagent.input_tokens`, `cached_input_tokens`, `output_tokens` and `reasoning_output_tokens`. The root thread's own usage is not counted there.
+
 ## 0.5.36
 
 Added the `orca` runtime, which drives one chat of a local Orca bot instead of starting an agent CLI. It is transport only: the Runtime Host's own notices go out through `orca agent send` (with `--now` while the bot is working, which Orca injects into the running turn), the turn ends when `orca agent wait` reports the newest notice's turn done, and the liveness probe reads `orca agent list`. Inbox, redelivery, watchdog and the standing prompt are the Host's existing ones; the standing prompt is written verbatim into a marked section of the bot's `SOUL.md`. `larkin config orca bot <name> [--orca-chat <id>]` binds the bot and its Home chat, and only the `cli` reply mode is accepted.

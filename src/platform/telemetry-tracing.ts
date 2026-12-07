@@ -56,6 +56,8 @@ class DurableSpanExporter implements SpanExporter {
 interface MessageTrace {
   root: Span; context: Context; agentId: string; messageHash: string; turn?: Span; turnContext?: Context;
   activitySpan?: Span; activityName?: "model.activity" | "tool.execute";
+  /** Running totals of the subagent tokens this message's turn spent; written onto the turn span. */
+  subagentUsage?: { inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningOutputTokens: number };
   pi?: {
     distribution: "builtin" | "external";
     submitAt?: number; acceptedAt?: number; turnStartAt?: number; firstOutputAt?: number; completedAt?: number; settledAt?: number;
@@ -378,6 +380,14 @@ export function createTelemetryRuntime(config: TelemetryConfig, options: Telemet
           const activitySpan = tracer.startSpan(activityName, { kind: SpanKind.INTERNAL,
             attributes: { "larkin.activity.type": event.activity, "larkin.observation.boundary": "runtime_event_interval" } }, current.turnContext ?? current.context);
           current.activityName = activityName; current.activitySpan = activitySpan;
+        } else if (event.type === "subagent-usage") {
+          const usage = current.subagentUsage ??= { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 };
+          usage.inputTokens += event.inputTokens; usage.cachedInputTokens += event.cachedInputTokens;
+          usage.outputTokens += event.outputTokens; usage.reasoningOutputTokens += event.reasoningOutputTokens;
+          (current.turn ?? current.root).setAttributes({
+            "larkin.subagent.input_tokens": usage.inputTokens, "larkin.subagent.cached_input_tokens": usage.cachedInputTokens,
+            "larkin.subagent.output_tokens": usage.outputTokens, "larkin.subagent.reasoning_output_tokens": usage.reasoningOutputTokens,
+          });
         } else if (event.type === "input-error") {
           current.turn?.setStatus({ code: SpanStatusCode.ERROR });
         } else if (event.type === "turn-end") endTrace(current, false);

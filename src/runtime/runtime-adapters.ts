@@ -227,8 +227,35 @@ function codexToolDisplay(item: Record<string, any> | undefined): { name: string
       ? item.changes.map((change: { path?: unknown }) => String(change?.path ?? "")).filter(Boolean).join(", ") : "" };
     case "webSearch": return { name: "web search", input: toolInputText(item.query) };
     case "dynamicToolCall": return { name: String(item.tool || "tool"), input: toolInputText(item.arguments) };
+    case "collabAgentToolCall": {
+      // A subagent call on the root thread: the child's own work never reaches the card, so this
+      // step is what shows the user (and the watchdog) that the turn is busy with a subagent.
+      const name = CODEX_COLLAB_TOOL_NAMES[String(item.tool)] ?? "subagent";
+      const task = typeof item.prompt === "string" ? (item.prompt.trim().split("\n", 1)[0] ?? "").trim() : "";
+      return { name, input: task ? `${name}: ${task}` : "" };
+    }
     default: return null;
   }
+}
+
+/** App-server collab tool ids mapped to the tool names the model calls. */
+const CODEX_COLLAB_TOOL_NAMES: Record<string, string> = {
+  spawnAgent: "spawn_agent", sendInput: "send_input", resumeAgent: "resume_agent", wait: "wait_agent",
+  closeAgent: "close_agent", sendMessage: "send_message", followupTask: "followup_task",
+  interruptAgent: "interrupt_agent", listAgents: "list_agents",
+};
+
+type CodexTokenBreakdown = { inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningOutputTokens: number };
+
+function codexTokenBreakdown(value: unknown): CodexTokenBreakdown | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const read = (key: string): number => {
+    const number = Number(record[key]);
+    return Number.isFinite(number) && number > 0 ? number : 0;
+  };
+  return { inputTokens: read("inputTokens"), cachedInputTokens: read("cachedInputTokens"),
+    outputTokens: read("outputTokens"), reasoningOutputTokens: read("reasoningOutputTokens") };
 }
 
 function attachLines(stream: ReadableLike | null, listener: (message: Record<string, any>) => void): void {
@@ -271,6 +298,8 @@ class CodexSession extends EventSession {
   private readonly turnOwnership = new Map<string, CodexTurnOwnership>();
   private readonly unassignedTurnInputs: string[] = [];
   private readonly recentTurnIds: string[] = [];
+  /** Last cumulative token usage seen per subagent thread, so each report becomes a delta. */
+  private readonly subagentUsage = new Map<string, CodexTokenBreakdown>();
   private initialized = false;
   private freshThreadParams: Record<string, unknown> | null = null;
   private resumeFallbackStarted = false;
@@ -487,6 +516,12 @@ class CodexSession extends EventSession {
     if (message.method === "thread/started") return;
     // Legacy unscoped notifications remain supported; isolation requires thread scope.
     const notificationThreadId = message.params?.threadId ?? message.params?.thread_id;
+    if (message.method === "thread/tokenUsage/updated") {
+      if (this.threadId && notificationThreadId != null && String(notificationThreadId) !== this.threadId) {
+        this.reportSubagentUsage(String(notificationThreadId), message.params?.tokenUsage?.total);
+      }
+      return;
+    }
     if (notificationThreadId != null && String(notificationThreadId) !== this.threadId) return;
     if (message.method === "turn/started") {
       this.activeTurnId = String(message.params?.turn?.id || "") || null;
@@ -546,6 +581,21 @@ class CodexSession extends EventSession {
       }
       this.pruneTurnOwnership();
     }
+  }
+
+  /** Turns a subagent thread's cumulative usage into a delta event; repeats and decreases report nothing. */
+  private reportSubagentUsage(threadId: string, totalUsage: unknown): void {
+    const total = codexTokenBreakdown(totalUsage);
+    if (!total) return;
+    const previous = this.subagentUsage.get(threadId);
+    this.subagentUsage.delete(threadId);
+    this.subagentUsage.set(threadId, total);
+    if (this.subagentUsage.size > 256) this.subagentUsage.delete(this.subagentUsage.keys().next().value!);
+    const delta = (key: keyof CodexTokenBreakdown): number => Math.max(0, total[key] - (previous?.[key] ?? 0));
+    const usage = { inputTokens: delta("inputTokens"), cachedInputTokens: delta("cachedInputTokens"),
+      outputTokens: delta("outputTokens"), reasoningOutputTokens: delta("reasoningOutputTokens") };
+    if (!usage.inputTokens && !usage.cachedInputTokens && !usage.outputTokens && !usage.reasoningOutputTokens) return;
+    this.emit({ type: "subagent-usage", ...usage });
   }
 
   private adoptThread(id: string): void {

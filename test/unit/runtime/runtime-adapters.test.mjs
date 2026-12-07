@@ -446,6 +446,52 @@ test("Codex child notifications cannot replace, fail or complete the root turn",
   assert.equal((await session.busyInput({ inputId: "after", kind: "inbox_update", text: "after", attempt: 0 })).status, "deferred");
 });
 
+test("Codex root subagent calls become tool steps named after the model's collab tools", async () => {
+  const { child, events } = await startedCodexTurn();
+  const before = events.length;
+  const notify = (method, params) => child.stdout.write(`${JSON.stringify({ method, params })}\n`);
+  const collab = (id, tool, extra = {}) => ({ type: "collabAgentToolCall", id, tool, senderThreadId: "thread-owned",
+    receiverThreadIds: [], prompt: null, model: null, reasoningEffort: null, agentsStates: {}, ...extra });
+  notify("item/started", { threadId: "thread-owned", item: collab("spawn-1", "spawnAgent", {
+    status: "inProgress", prompt: "  查重：iOS 聊天页闪退\n表格 token ABC，sheet q3uqcb" }) });
+  notify("item/completed", { threadId: "thread-owned", item: collab("spawn-1", "spawnAgent", {
+    status: "completed", prompt: "查重：iOS 聊天页闪退", receiverThreadIds: ["child-thread"] }) });
+  notify("item/started", { threadId: "thread-owned", item: collab("wait-1", "wait", { status: "inProgress", receiverThreadIds: ["child-thread"] }) });
+  notify("item/completed", { threadId: "thread-owned", item: collab("wait-1", "wait", { status: "failed", receiverThreadIds: ["child-thread"] }) });
+  notify("item/started", { threadId: "thread-owned", item: collab("odd-1", "somethingNew", { status: "inProgress" }) });
+  notify("item/started", { threadId: "child-thread", item: collab("nested-1", "spawnAgent", { status: "inProgress", prompt: "nested" }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events.slice(before), [
+    { type: "activity", activity: "tool", name: "spawn_agent", text: "spawn_agent: 查重：iOS 聊天页闪退", toolId: "spawn-1" },
+    { type: "tool-result", ok: true, toolId: "spawn-1" },
+    { type: "activity", activity: "tool", name: "wait_agent", toolId: "wait-1" },
+    { type: "tool-result", ok: false, toolId: "wait-1" },
+    { type: "activity", activity: "tool", name: "subagent", toolId: "odd-1" },
+  ], "only the root thread's collab calls show, the task's first line labels a spawn, and a child's own spawns stay hidden");
+});
+
+test("Codex subagent token usage reaches the host as deltas while the root thread's usage stays out", async () => {
+  const { child, events } = await startedCodexTurn();
+  const before = events.length;
+  const usage = (threadId, input, cached, output, reasoning) => child.stdout.write(`${JSON.stringify({
+    method: "thread/tokenUsage/updated", params: { threadId, turnId: "t", tokenUsage: {
+      total: { totalTokens: input + output, inputTokens: input, cachedInputTokens: cached, cacheWriteInputTokens: 0,
+        outputTokens: output, reasoningOutputTokens: reasoning },
+      last: { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 },
+      modelContextWindow: null } } })}\n`);
+  usage("thread-owned", 40_000, 39_000, 300, 20);
+  usage("child-a", 12_000, 0, 200, 50);
+  usage("child-a", 12_000, 0, 200, 50);
+  usage("child-a", 25_000, 11_500, 450, 80);
+  usage("child-b", 9_000, 0, 100, 0);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events.slice(before), [
+    { type: "subagent-usage", inputTokens: 12_000, cachedInputTokens: 0, outputTokens: 200, reasoningOutputTokens: 50 },
+    { type: "subagent-usage", inputTokens: 13_000, cachedInputTokens: 11_500, outputTokens: 250, reasoningOutputTokens: 30 },
+    { type: "subagent-usage", inputTokens: 9_000, cachedInputTokens: 0, outputTokens: 100, reasoningOutputTokens: 0 },
+  ], "a repeated total adds nothing and the root thread's own usage is not a subagent's");
+});
+
 for (const eventKind of ["late steer rejection", "completed", "failed", "interrupted", "configuration completion", "error", "codex/event/error"]) {
   test(`Codex stale ${eventKind} preserves a newer root turn and old input ownership`, async () => {
     const { child, session, events, turnId } = await startedCodexTurn();

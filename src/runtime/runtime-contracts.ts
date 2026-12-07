@@ -53,6 +53,11 @@ export type NormalizedRuntimeEvent =
    * Feeds the streaming card reply; never contains thinking or tool payloads.
    */
   | { type: "text-delta"; text: string; newBlock?: boolean }
+  /**
+   * Token usage a subagent (a child thread the runtime spawned) spent since the last report, as
+   * non-negative deltas. Feeds telemetry only; the root thread's own usage is not reported here.
+   */
+  | { type: "subagent-usage"; inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningOutputTokens: number }
   | { type: "turn-end"; sessionId?: string; turnId?: string }
   | { type: "input-error"; inputId?: string; retryable: boolean; willRetry?: boolean; message: string;
       errorCategory?: "billing" | "quota" | "rate_limit" | "auth" | "context_window" | "provider"; nextAction?: string;

@@ -574,7 +574,14 @@ async function spawnNativeTransparent(
   });
 }
 
-function guardedTarget(decision: Extract<LarkCliCommandDecision, { kind: "guarded" }>, argv: readonly string[], store: AgentStateStore): FreshnessTarget {
+function guardedTarget(
+  decision: Extract<LarkCliCommandDecision, { kind: "guarded" }>,
+  argv: readonly string[],
+  store: AgentStateStore,
+  env: Env,
+  io: LarkCliIo,
+  dependencies: LarkCliLauncherDependencies,
+): FreshnessTarget {
   if (decision.operation === "send") {
     const chatId = policyFlagValue(argv, "--chat-id");
     const userId = policyFlagValue(argv, "--user-id");
@@ -586,8 +593,91 @@ function guardedTarget(decision: Extract<LarkCliCommandDecision, { kind: "guarde
   const messageId = policyFlagValue(argv, "--message-id");
   if (!messageId) throw new Error(`${decision.operation} 写入缺少 --message-id`);
   const target = store.resolveInboxMessageTarget(messageId);
-  if (!target) throw new Error(`${decision.operation === "reply" ? "回复未发送" : `${decision.operation} 未执行`}：本 Agent 的 Inbox 记录里没有 ${messageId}`);
-  return feishuImTarget(target);
+  if (target) return feishuImTarget(target);
+  if (decision.operation === "reply") return resolveReplyTargetFromFeishu(messageId, env, io, dependencies);
+  throw new Error(`${decision.operation} 未执行：本 Agent 的 Inbox 记录里没有 ${messageId}`);
+}
+
+/** The Inbox target string (`chat:<id>` / `thread:<chat>:<thread>`) a Feishu IM freshness target stands for. */
+function inboxTargetOf(target: FreshnessTarget): string {
+  if (target.resourceKind === "thread") {
+    const slash = target.resourceId.indexOf("/");
+    return `thread:${target.resourceId.slice(0, slash)}:${target.resourceId.slice(slash + 1)}`;
+  }
+  return `chat:${target.resourceId}`;
+}
+
+function nativeErrorCode(result: SpawnSyncReturns<string>): number | null {
+  for (const text of [result.stderr, result.stdout]) {
+    try {
+      const code = (JSON.parse(text || "") as { error?: { code?: unknown } } | null)?.error?.code;
+      if (typeof code === "number") return code;
+    } catch { /* not a JSON error envelope */ }
+  }
+  return null;
+}
+
+// Feishu answers these codes when the message ID itself is invalid or unknown.
+const FEISHU_MESSAGE_NOT_FOUND_CODES = new Set([99992354, 230001, 230011]);
+// Feishu answers these codes when the caller (the bot) is not a member of the chat.
+const FEISHU_NOT_IN_CHAT_CODES = new Set([232011, 230002]);
+
+/**
+ * A reply may target a real group message that predates this Agent's Inbox or never
+ * mentioned it. Same-chat +messages-send is already allowed, so the reply binds the
+ * chat/thread Feishu reports for the message, read with the Runtime bot identity, and
+ * proves the bot is a member of that chat. It never binds a guessed or synthetic target.
+ */
+function resolveReplyTargetFromFeishu(
+  messageId: string,
+  env: Env,
+  io: LarkCliIo,
+  dependencies: LarkCliLauncherDependencies,
+): FreshnessTarget {
+  const refuse = (reason: string): never => { throw new Error(`回复未发送：${reason}`); };
+  if (!/^om_[A-Za-z0-9_-]+$/.test(messageId)) {
+    refuse(`${messageId} 不是飞书消息 ID，也不在本 Agent 的 Inbox 记录里；rem_、redeliver_ 等是 Larkin 内部记录，请回复原始 om_ 消息`);
+  }
+  const lookup = callNative([
+    "im", "+messages-mget", "--message-ids", messageId, "--no-reactions", "--json", "--as", "bot",
+  ], env, io, dependencies);
+  if (lookup.error) refuse(`无法向飞书确认 ${messageId}：${lookup.error.message}`);
+  if (lookup.status !== 0) {
+    const code = nativeErrorCode(lookup);
+    if (code !== null && FEISHU_MESSAGE_NOT_FOUND_CODES.has(code)) refuse(`飞书说 ${messageId} 不存在（错误码 ${code}）；请核对消息 ID`);
+    if (code !== null && FEISHU_NOT_IN_CHAT_CODES.has(code)) refuse(`机器人不在 ${messageId} 所在的群里（错误码 ${code}）`);
+    refuse(`无法向飞书确认 ${messageId}（+messages-mget 退出 ${lookup.status ?? "无状态"}）：${(lookup.stderr || lookup.stdout || "无详情").trim().split("\n")[0]}`);
+  }
+  let value: unknown;
+  try { value = JSON.parse(lookup.stdout || ""); } catch { refuse(`无法向飞书确认 ${messageId}：+messages-mget 返回的不是 JSON`); }
+  const root = value as { ok?: unknown; identity?: unknown; data?: { messages?: unknown } } | null;
+  if (!root || root.ok !== true || root.identity !== "bot" || !root.data || !Array.isArray(root.data.messages)) {
+    refuse(`无法向飞书确认 ${messageId}：+messages-mget 没有以机器人身份成功返回消息列表`);
+  }
+  const message = (root!.data!.messages as unknown[]).find((row) => row && typeof row === "object" && !Array.isArray(row)
+    && (row as { message_id?: unknown }).message_id === messageId) as FeishuImMessage & { deleted?: unknown } | undefined;
+  if (!message) {
+    refuse(`机器人用 +messages-mget 查不到 ${messageId}：消息不存在，或机器人不在它所在的群里（飞书对这两种情况返回相同的空结果）`);
+  }
+  if (message!.deleted === true) refuse(`${messageId} 已被撤回`);
+  const chatId = message!.chat_id;
+  if (typeof chatId !== "string" || !chatId) refuse(`飞书没有返回 ${messageId} 所在的群`);
+  const membership = callNative([
+    "im", "+chat-members-list", "--chat-id", chatId!, "--member-types", "bot", "--json", "--as", "bot",
+  ], env, io, dependencies);
+  if (membership.error || membership.status !== 0) {
+    const code = membership.error ? null : nativeErrorCode(membership);
+    if (code !== null && FEISHU_NOT_IN_CHAT_CODES.has(code)) refuse(`机器人不在 ${messageId} 所在的群 ${chatId} 里（错误码 ${code}）`);
+    refuse(`无法确认机器人在群 ${chatId} 里：${membership.error?.message ?? (membership.stderr || membership.stdout || "无详情").trim().split("\n")[0]}`);
+  }
+  try {
+    const listed = JSON.parse(membership.stdout || "") as { ok?: unknown; identity?: unknown } | null;
+    if (!listed || listed.ok !== true || listed.identity !== "bot") throw new Error("unsuccessful");
+  } catch { refuse(`无法确认机器人在群 ${chatId} 里：+chat-members-list 没有以机器人身份成功返回`); }
+  const threadId = message!.thread_id;
+  return typeof threadId === "string" && threadId
+    ? feishuImTarget(`thread:${chatId}:${threadId}`)
+    : feishuImTarget(`chat:${chatId}`);
 }
 
 type RecallLedgerEntry = {
@@ -1260,7 +1350,7 @@ export function runLarkCli(
     const urgent = decision.operation === "urgent-app"
       ? resolveUrgentAppTarget(effectiveArgv, privateEnv, io, nativeDependencies)
       : null;
-    const target = recall?.target ?? urgent?.target ?? guardedTarget(decision, effectiveArgv, store);
+    const target = recall?.target ?? urgent?.target ?? guardedTarget(decision, effectiveArgv, store, privateEnv, io, nativeDependencies);
     const targetKey = serializeFeishuImTarget(target);
     const generation = freshnessGeneration(privateEnv);
     const seen = store.readFreshnessCursor<FeishuImCursor>(targetKey, generation);
@@ -1304,7 +1394,7 @@ export function runLarkCli(
     const writeMessage = writeResponseMessage(write);
     const deliveryTarget = decision.operation === "send"
       ? `chat:${policyFlagValue(effectiveArgv, "--chat-id")}`
-      : store.resolveInboxMessageTarget(policyFlagValue(effectiveArgv, "--message-id") || "") || targetKey;
+      : store.resolveInboxMessageTarget(policyFlagValue(effectiveArgv, "--message-id") || "") || inboxTargetOf(target);
     const matchingReminderContexts = store.resolveCurrentReminders().filter((reminder) => reminder.deliveryTarget === deliveryTarget);
     // When recurring firings overlap, attach this write to one occurrence rather
     // than dropping audit state merely because reminder_id is shared. Reuse this

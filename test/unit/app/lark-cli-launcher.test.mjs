@@ -31,8 +31,11 @@ function fixture(history = { ok: true, identity: "bot", data: { messages: [] } }
   } };
   let writeResult = { status: 7, signal: null, output: [], pid: 1,
     stdout: "native-out\n", stderr: "native-err\n", error: undefined };
+  let nativeOverride = null;
   const spawn = (command, args, options) => {
     calls.push({ command, args, options });
+    const overridden = nativeOverride?.(args.slice(1));
+    if (overridden) return { status: 0, signal: null, output: [], pid: 1, stdout: "", stderr: "", error: undefined, ...overridden };
     const isHistory = ["+chat-messages-list", "+threads-messages-list", "+messages-mget"].includes(args[2])
       || (args[1] === "api" && args[2] === "GET" && args[3] === "/open-apis/im/v1/messages");
     if (isHistory) {
@@ -57,6 +60,7 @@ function fixture(history = { ok: true, identity: "bot", data: { messages: [] } }
     setWriteResult(value) { writeResult = value; },
     setHistory(value) { historyHolder.value = value; },
     setMembers(value) { membersHolder.value = value; },
+    setNative(fn) { nativeOverride = fn; },
   };
 }
 
@@ -373,6 +377,120 @@ test("a message this Agent sent can be patched in place; others' and failed send
     fs.rmSync(own.root, { recursive: true, force: true });
     fs.rmSync(other.root, { recursive: true, force: true });
   }
+});
+
+test("a reply to a real group message outside the Inbox is bound through the bot's +messages-mget and lands in its thread", () => {
+  const f = fixture({ ok: true, identity: "bot", data: { messages: [
+    { message_id: "om_old_ticket", chat_id: "oc_ticket_room", thread_id: "omt_ticket_thread", create_time: "1786957010773",
+      sender: { id: "ou_someone", id_type: "open_id", sender_type: "user" } },
+    { message_id: "om_newer_in_thread", chat_id: "oc_ticket_room", thread_id: "omt_ticket_thread", create_time: "1786957099999",
+      sender: { id: "ou_someone", id_type: "open_id", sender_type: "user" } },
+  ] } });
+  try {
+    // The Agent read this thread earlier, so its read position covers only the old ticket.
+    seedRecallCursor(f.store, "feishu.im/thread/oc_ticket_room/omt_ticket_thread", "1786957010773", ["om_old_ticket"]);
+    f.setWriteResult({ status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+      stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { message_id: "om_ticket_reply", chat_id: "oc_ticket_room" } })}\n` });
+    const argv = ["im", "+messages-reply", "--message-id", "om_old_ticket", "--reply-in-thread", "--text", "工单已建"];
+    const result = f.run(argv);
+    assert.equal(result.code, 0, result.stderr);
+    const trace = nativeTrace(f.calls);
+    const lookup = trace.find((args) => args[1] === "+messages-mget");
+    assert.ok(lookup, "the message is looked up on Feishu");
+    assert.equal(lookup[lookup.indexOf("--message-ids") + 1], "om_old_ticket");
+    assert.equal(lookup[lookup.indexOf("--as") + 1], "bot");
+    const membership = trace.find((args) => args[1] === "+chat-members-list");
+    assert.ok(membership, "the bot's membership in the message's chat is confirmed");
+    assert.equal(membership[membership.indexOf("--chat-id") + 1], "oc_ticket_room");
+    assert.equal(membership[membership.indexOf("--as") + 1], "bot");
+    const writes = trace.filter((args) => args[1] === "+messages-reply");
+    assert.equal(writes.length, 1);
+    assert.deepEqual(writes[0].slice(0, 6), ["im", "+messages-reply", "--message-id", "om_old_ticket", "--reply-in-thread", "--text"]);
+    assert.equal(writes[0][writes[0].indexOf("--as") + 1], "bot");
+    assert.ok(writes[0].includes("--idempotency-key"), "the reply keeps its provider idempotency key");
+    assert.ok(trace.indexOf(lookup) < trace.indexOf(writes[0]) && trace.indexOf(membership) < trace.indexOf(writes[0]));
+    assert.equal(f.store.resolveInboxMessageTarget("om_ticket_reply"), "thread:oc_ticket_room:omt_ticket_thread",
+      "the sent reply is anchored to the original thread");
+    const notice = result.stderr.split("\n").find((line) => line.includes("newer_messages"));
+    assert.ok(notice, `the freshness notice still fires for unread messages in the thread: ${result.stderr}`);
+    assert.match(notice, /feishu\.im\/thread\/oc_ticket_room\/omt_ticket_thread/);
+    assert.match(notice, /om_newer_in_thread/);
+
+    const again = f.run(argv);
+    assert.equal(again.code, 0, again.stderr);
+    const replies = nativeTrace(f.calls).filter((args) => args[1] === "+messages-reply");
+    assert.equal(replies.length, 2);
+    const key = (args) => args[args.indexOf("--idempotency-key") + 1];
+    assert.equal(key(replies[0]), key(replies[1]), "a retried reply reuses the same idempotency key");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("a reply to a real chat message outside the Inbox and outside any thread binds the chat", () => {
+  const f = fixture({ ok: true, identity: "bot", data: { messages: [
+    { message_id: "om_plain_old", chat_id: "oc_plain_room", create_time: "1786957010773",
+      sender: { id: "ou_someone", id_type: "open_id", sender_type: "user" } },
+  ] } });
+  try {
+    f.setWriteResult({ status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+      stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { message_id: "om_plain_reply", chat_id: "oc_plain_room" } })}\n` });
+    const result = f.run(["im", "+messages-reply", "--message-id", "om_plain_old", "--text", "收到"]);
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(f.store.resolveInboxMessageTarget("om_plain_reply"), "chat:oc_plain_room");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("a reply outside the Inbox is refused, naming why, when Feishu cannot confirm the message or the bot's membership", () => {
+  const replyArgv = (messageId) => ["im", "+messages-reply", "--message-id", messageId, "--reply-in-thread", "--text", "hi"];
+  const failed = (code, message) => ({ status: 1, stdout: "",
+    stderr: `${JSON.stringify({ ok: false, identity: "bot", error: { type: "api", code, message } })}\n` });
+  const cases = [
+    { name: "an ID Feishu says does not exist", messageId: "om_made_up",
+      native: (args) => args[1] === "+messages-mget" ? failed(99992354, "not a valid {open_message_id} or not exists") : null,
+      error: /回复未发送：飞书说 om_made_up 不存在/, lookups: ["+messages-mget"] },
+    { name: "an empty lookup (missing message or a chat the bot is not in)", messageId: "om_hidden",
+      history: { ok: true, identity: "bot", data: { messages: [] } },
+      error: /回复未发送：机器人用 \+messages-mget 查不到 om_hidden.*不存在.*不在/, lookups: ["+messages-mget"] },
+    { name: "a recalled message", messageId: "om_recalled",
+      history: { ok: true, identity: "bot", data: { messages: [{ message_id: "om_recalled", chat_id: "oc_room", deleted: true }] } },
+      error: /回复未发送：om_recalled 已被撤回/, lookups: ["+messages-mget"] },
+    { name: "a chat the bot is not in", messageId: "om_foreign",
+      history: { ok: true, identity: "bot", data: { messages: [{ message_id: "om_foreign", chat_id: "oc_foreign_room" }] } },
+      native: (args) => args[1] === "+chat-members-list" ? failed(232011, "operator is not in the chat") : null,
+      error: /回复未发送：机器人不在 om_foreign 所在的群 oc_foreign_room 里/, lookups: ["+messages-mget", "+chat-members-list"] },
+    { name: "a synthetic Larkin record", messageId: "rem_reminder_1_abc",
+      error: /回复未发送：rem_reminder_1_abc 不是飞书消息 ID/, lookups: [] },
+    { name: "a redelivery record", messageId: "redeliver_a1b2c3",
+      error: /回复未发送：redeliver_a1b2c3 不是飞书消息 ID/, lookups: [] },
+  ];
+  for (const testCase of cases) {
+    const f = fixture(testCase.history);
+    try {
+      if (testCase.native) f.setNative(testCase.native);
+      const result = f.run(replyArgv(testCase.messageId));
+      assert.equal(result.code, 2, `${testCase.name}: ${result.stderr}`);
+      assert.match(result.stderr, testCase.error, testCase.name);
+      const trace = nativeTrace(f.calls);
+      assert.deepEqual(trace.map((args) => args[1]), testCase.lookups, `${testCase.name}: only read lookups ran, no write`);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test("a reply to an Inbox message binds from the Inbox without asking Feishu", () => {
+  const f = fixture();
+  try {
+    f.store.appendNdjson("inbox", { message_id: "om_inbox_known", chat_id: "oc_inbox_room", thread_id: "omt_inbox_thread", content: "q" });
+    f.store.pollInbox({ target: "thread:oc_inbox_room:omt_inbox_thread", limit: 1 });
+    const expected = f.store.resolveInboxMessageTarget("om_inbox_known");
+    assert.ok(expected, "the Inbox knows the message");
+    f.setWriteResult({ status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+      stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { message_id: "om_inbox_reply" } })}\n` });
+    const result = f.run(["im", "+messages-reply", "--message-id", "om_inbox_known", "--reply-in-thread", "--text", "a"]);
+    assert.equal(result.code, 0, result.stderr);
+    const trace = nativeTrace(f.calls).map((args) => args[1]);
+    assert.equal(trace.includes("+messages-mget"), false);
+    assert.equal(trace.includes("+chat-members-list"), false);
+    assert.equal(f.store.resolveInboxMessageTarget("om_inbox_reply"), expected);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test("guarded IM bodies normalize literal escaped newlines and tabs before provider delivery", () => {

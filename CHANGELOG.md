@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.49
+
+An Agent can now reply to a real message in a group it is in even when that message is not in its Inbox, for example a message sent before the Agent joined Larkin or one that never mentioned it. Before, `larkin im +messages-reply --message-id om_… --reply-in-thread` failed with 「回复未发送：本 Agent 的 Inbox 记录里没有 om_…」, although `+messages-send --chat-id` to the same group was allowed.
+
+When the Inbox does not know the message, Larkin now asks Feishu with the bot identity: `im +messages-mget` gives the message's chat and thread, and `im +chat-members-list --member-types bot` proves the bot is in that chat. The reply is then bound to that thread (or to the chat for a message outside any thread) and goes through the same idempotency key and after-write freshness notice as an Inbox reply. The reply itself is the official `+messages-reply` command, unchanged.
+
+A reply is still refused, and the error says which case applies, when:
+
+- the ID is not a Feishu `om_` message ID, such as a `rem_` or `redeliver_` Larkin record;
+- Feishu says the ID does not exist;
+- the bot's lookup returns nothing, which Feishu does for both a missing message and a chat the bot is not in;
+- the message was recalled;
+- Feishu answers that the bot is not in the message's chat.
+
+Replies to Inbox messages bind from the Inbox as before and make no extra Feishu call. `im messages patch` still accepts only Inbox messages and the Agent's own sent messages.
+
 ## 0.5.48
 
 The standing prompt now treats a text about a request as a loop the Agent must close. Three existing sentences are rewritten, and none are added:

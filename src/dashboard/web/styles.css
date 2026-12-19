@@ -232,6 +232,10 @@ button:disabled, select:disabled, input:disabled { cursor: not-allowed; opacity:
 .persona-switch button { min-height: 30px; display: inline-flex; align-items: center; gap: 5px; border: 0; border-radius: 7px; padding: 5px 12px; background: transparent; color: var(--ink); font-size: 12px; font-weight: 600; }
 .persona-switch button.active { background: var(--accent-soft); color: var(--accent); }
 .standing-prompt .capability-detail-badges { margin-bottom: 10px; }
+.standing-prompt-block { margin-top: 14px; }
+.standing-prompt-block > h4, .standing-prompt-block > summary { margin: 0 0 6px; font: 600 13px Georgia, serif; }
+.standing-prompt-block > summary { cursor: pointer; }
+.standing-prompt-block small { margin-left: 8px; color: var(--subtle); font: 400 11.5px Inter, ui-sans-serif, system-ui, sans-serif; }
 .persona-switch small { color: var(--subtle); font-weight: 400; }
 .capability-layout { display: grid; grid-template-columns: minmax(0, 3fr) minmax(220px, 2fr); gap: 16px; align-items: start; }
 .capability-groups { min-width: 0; display: grid; gap: 16px; }

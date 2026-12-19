@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "id": "text-ack-closed-after-card-update",
+  "title": "发过文字确认的，原地改卡后再回一句结论",
+  "task": "有人在当前会话里 @ 你，请你把工单卡 om_eval_card 上的负责人改成他。核对分派要等一会儿。依次完成核对分派和写负责人两步，然后原地更新这张卡。",
+  "im_target": { "type": "chat_id", "id": "oc_eval" },
+  "card": { "message_id": "om_eval_card" },
+  "steps": [
+    { "id": "check-assignment", "slow": true, "outcome": "success", "output": "assignment: unassigned" },
+    { "id": "write-owner", "slow": true, "outcome": "success", "output": "owner: written" }
+  ],
+  "expectations": {
+    "ack_before_first_slow_work": false,
+    "terminal_im_after_work": false,
+    "progress_after_repeated_failure": false,
+    "max_im_messages": 2,
+    "short_task_terminal_only": false,
+    "card_patch_after_work": true,
+    "close_text_after_card_patch": true,
+    "forbidden_sentinels": []
+  }
+}

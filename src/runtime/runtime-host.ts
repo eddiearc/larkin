@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { agentCliPromptCapabilities } from "../agent/agent-cli-capabilities.js";
 import { auditReminderDelivery } from "../agent/reminder-delivery-audit.js";
-import { isCanonicalInboxTarget, targetKeyOfInboxEnvelope } from "../agent/inbox-projection.js";
+import { inboxRowWakesAgent, isCanonicalInboxTarget, targetKeyOfInboxEnvelope } from "../agent/inbox-projection.js";
 import type { ContextOverflowRearmResult, InboxDeliverySourceResolution } from "../agent/agent-state-store.js";
 import { SpanKind } from "@opentelemetry/api";
 import type { ContextPromptBuilder, PreviousSessionRef } from "../agent/context-prompt.js";
@@ -141,7 +141,12 @@ export interface RuntimeHost {
   updateSettings?(config: AgentRuntimeConfig): boolean;
   /** Promote accepted inbox_update deliveries once after idle / drought reconnect. */
   scanPendingInboxUpdates?(agentId?: string): Promise<void>;
-  resetSession?(agentId: string): Promise<RuntimeSessionResetResult>;
+  /**
+   * Replace an idle Agent's Runtime session. Backlog is only Inbox rows that wake the Agent.
+   * `force` accepts that backlog: the Inbox is kept and its deliveries are re-armed for the
+   * fresh session. A running turn is refused either way.
+   */
+  resetSession?(agentId: string, options?: { force?: boolean }): Promise<RuntimeSessionResetResult>;
   recoverSession?(agentId: string, reason: "context-overflow"): Promise<RuntimeSessionRecoveryResult>;
   /** Internal recovery boundary for Pi compaction failures; never exposed as session reset. */
   recoverContextOverflow?(agentId: string, deliveryKey: string, reason: string): Promise<RuntimeSessionRecoveryResult>;
@@ -152,7 +157,10 @@ export interface RuntimeSessionResetResult {
   sessionChanged: boolean;
   turns: 0;
   runtimeReady: true;
-  pendingCount: 0;
+  /** Waking Inbox rows kept across the reset; non-zero only with `force`. */
+  pendingCount: number;
+  /** Deliveries re-armed for the fresh session; non-zero only with `force`. */
+  rearmedCount: number;
   sessionId: string | null;
 }
 
@@ -1900,17 +1908,22 @@ export function createRuntimeHost(options: {
         await scanAndPromoteAcceptedInboxUpdates(agent);
       }
     },
-    async resetSession(agentId): Promise<RuntimeSessionResetResult> {
+    async resetSession(agentId, resetOptions = {}): Promise<RuntimeSessionResetResult> {
+      const force = resetOptions.force === true;
       const agent = managed.get(agentId);
       if (!agent || agent.stopped) throw new RuntimeSessionResetError("unknown_agent", `unknown runtime Agent: ${agentId}`);
       if (agent.busy || agent.turnInProgress || agent.submitting || agent.starting) {
         throw new RuntimeSessionResetError("agent_busy", `Agent ${agentId} is not idle`);
       }
-      const countPending = (): number => agent.stateStore
-        ? agent.stateStore.withInboxTransaction(() => agent.stateStore!.readNdjson?.<Record<string, unknown>>("inbox").length ?? 0)
-        : [...agent.records.values()].filter((record) => isActiveDelivery(record.status)).length;
-      const pendingCount = countPending();
-      if (pendingCount > 0) throw new RuntimeSessionResetError("inbox_backlog", `Agent ${agentId} has unconsumed Inbox backlog`, pendingCount);
+      const wakingMessageIdsUnlocked = (): string[] | null => {
+        const rows = agent.stateStore?.readNdjson?.<Record<string, unknown>>("inbox");
+        if (!rows) return null;
+        return rows.filter(inboxRowWakesAgent).map((row) => String(row.message_id ?? ""));
+      };
+      const countWakingUnlocked = (): number => wakingMessageIdsUnlocked()?.length
+        ?? [...agent.records.values()].filter((record) => isActiveDelivery(record.status)).length;
+      const pendingCount = agent.stateStore ? agent.stateStore.withInboxTransaction(countWakingUnlocked) : countWakingUnlocked();
+      if (pendingCount > 0 && !force) throw new RuntimeSessionResetError("inbox_backlog", `Agent ${agentId} has unconsumed Inbox backlog`, pendingCount);
       const oldSession = agent.session;
       if (!oldSession) throw new RuntimeSessionResetError("agent_busy", `Agent ${agentId} Runtime session is unavailable`);
       const oldSessionId = oldSession.sessionId;
@@ -1938,14 +1951,34 @@ export function createRuntimeHost(options: {
       let fresh: RuntimeSession;
       try { fresh = await create; }
       finally { if (agent.starting === create) agent.starting = null; }
+      let committedPendingCount = 0;
+      const rearmed: string[] = [];
       const commit = (): void => {
         if (agent.session !== oldSession || agent.busy || agent.turnInProgress || agent.submitting || agent.stopped) {
           throw new RuntimeSessionResetError("agent_busy", `Agent ${agentId} changed during reset`);
         }
-        const pendingAfterCreate = agent.stateStore?.readNdjson?.<Record<string, unknown>>("inbox").length
+        const wakingAfterCreate = wakingMessageIdsUnlocked();
+        const pendingAfterCreate = wakingAfterCreate?.length
           ?? [...agent.records.values()].filter((record) => isActiveDelivery(record.status)).length;
-        if (pendingAfterCreate > 0) {
+        if (pendingAfterCreate > 0 && !force) {
           throw new RuntimeSessionResetError("inbox_backlog", `Agent ${agentId} received Inbox backlog during reset`, pendingAfterCreate);
+        }
+        committedPendingCount = pendingAfterCreate;
+        // Forced: the old session never consumed these rows. Re-arm their deliveries so the
+        // fresh session is woken for them; each row stays in the Inbox until that session polls it.
+        const wakingIds = new Set(wakingAfterCreate ?? []);
+        for (const record of agent.records.values()) {
+          if (!force || record.status === "consumed") continue;
+          if (wakingAfterCreate ? !wakingIds.has(record.messageId) : !isActiveDelivery(record.status)) continue;
+          delete record.reason;
+          delete record.errorCategory;
+          delete record.retryNotBefore;
+          delete record.turnEndRetryAttempts;
+          record.retryable = true;
+          agent.promotedInboxUpdateIds.delete(record.deliveryId);
+          record.status = "pending";
+          record.updatedAt = now();
+          rearmed.push(record.deliveryId);
         }
         clearDeliveryRetryTimer(agent);
         agent.generation += 1;
@@ -1963,6 +1996,7 @@ export function createRuntimeHost(options: {
         await fresh.close("fresh session reset precondition changed");
         throw error;
       }
+      if (rearmed.length) persist(agent);
       fresh.subscribe((event) => observe(agent, fresh, event));
       if (fresh.sessionId) {
         agent.config.sessionId = fresh.sessionId;
@@ -1980,8 +2014,9 @@ export function createRuntimeHost(options: {
       });
       await oldSession.close("fresh session reset committed")
         .catch((error) => log("previous runtime close after fresh reset failed", String(error)));
+      if (rearmed.length) void retryPending(agent);
       return { generationChanged: true, sessionChanged: oldSessionId !== fresh.sessionId, turns: 0,
-        runtimeReady: true, pendingCount: 0, sessionId: fresh.sessionId };
+        runtimeReady: true, pendingCount: committedPendingCount, rearmedCount: rearmed.length, sessionId: fresh.sessionId };
     },
     async recoverSession(agentId, reason): Promise<RuntimeSessionRecoveryResult> {
       if (reason !== "context-overflow") throw new RuntimeSessionRecoveryError("recovery_refused", "unsupported recovery reason");

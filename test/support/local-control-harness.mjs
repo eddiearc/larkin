@@ -64,11 +64,11 @@ const resetAgent = { agentId: resetAgentId, name: resetAgentId, runtime: "pi", m
   stateDir: path.join(root, "state", "agents", resetAgentId) };
 const resetHost = createHostShell({ env: { ...process.env, LARKIN_HOME: root, LARKIN_CONFIG_DIR: root,
   LARKIN_SERVER_ID: "server-control", LARKIN_AGENTS_CONFIG: JSON.stringify([resetAgent]), LARKIN_INBOUND_DROUGHT_SEC: "0" },
-  runtimeHost: resetRuntimeHost, eventSourceStartDelayMs: 60_000,
+  runtimeHost: resetRuntimeHost, eventSourceStartDelayMs: 60_000, redeliveryDelayMs: 60_000,
   managedCliForAgent: () => ({ command: { command: "/test/lark-cli", argsPrefix: [], version: "1.0.80" }, env: {} }),
   channelPackage: { createLarkChannel() { throw new Error("not started in control harness"); } }, logImpl: () => {} });
 if (recoveryWorkflow) {
-  for (let index = 0; index < 4; index += 1) resetStore.appendNdjson("inbox", { message_id: `om_workflow_context_${index}`, chat_id: "oc_workflow_context", content: "synthetic" });
+  for (let index = 0; index < 4; index += 1) resetStore.appendNdjson("inbox", { message_id: `om_workflow_context_${index}`, wake: true, chat_id: "oc_workflow_context", content: "synthetic" });
   resetStore.writeJson("runtimeDeliveries", { version: 1, records: Array.from({ length: 4 }, (_, index) => ({
     deliveryId: `workflow-delivery-${index}`, messageId: `om_workflow_context_${index}`, status: "error", retryable: false,
     reason: "Codex error: Your input exceeds the context window of this model. Please adjust your input and try again.", errorCategory: "context_window",
@@ -93,8 +93,8 @@ const serverOptions = {
   async resetSession(request) {
     fs.appendFileSync(calls, `reset:${request.agentId}\n`);
     await new Promise((resolve) => setTimeout(resolve, 80));
-    const result = await resetHost.resetSession(request.agentId, request.waitReadyMs);
-    return { ok: result.readyForFreshScenario, agentId: request.agentId, ...result };
+    const result = await resetHost.resetSession(request.agentId, request.waitReadyMs, { force: request.force });
+    return { ok: result.readyForFreshScenario || (result.backlogReplayed && !result.code), agentId: request.agentId, ...result };
   },
   async recoverSession(request) {
     if (recoveryWorkflow) {

@@ -36,6 +36,40 @@ test("public session reset emits stable truthful JSON without raw session identi
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test("public session reset --force forwards force and reports the handed-over backlog", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-session-cli-force-"));
+  const agentId = "cli_resetForceA1";
+  fs.writeFileSync(path.join(root, "config.json"), JSON.stringify({ version: 3, serverId: "server-test", activeAgent: agentId,
+    agents: { [agentId]: { runtime: "codex", model: "gpt-5.3-codex" } } }), { mode: 0o600 });
+  let stdout = "", request;
+  try {
+    const code = await runSessionCli(["reset", "--agent", agentId, "--json", "--force"],
+      { ...process.env, LARKIN_CONFIG_DIR: root }, {
+        async request(input) { request = input; return { ok: true, agentId,
+          resetCommitted: true, generationChanged: true, sessionChanged: true, turns: 0,
+          runtimeReady: true, channelConnected: true, reconnecting: false, pendingCount: 2,
+          rearmedCount: 2, backlogReplayed: true, readyForFreshScenario: false, inboundObserved: false }; },
+        io: { stdout: (value) => { stdout += value; }, stderr() {} },
+      });
+    assert.equal(code, 0);
+    assert.equal(request.force, true);
+    assert.deepEqual(JSON.parse(stdout), { ok: true, agent_id: agentId,
+      reset_committed: true, generation_changed: true, session_changed: true, turns: 0,
+      runtime_ready: true, channel_connected: true, reconnecting: false, pending_count: 2,
+      ready_for_fresh_scenario: false, rearmed_count: 2, backlog_replayed: true, inbound_observed: false });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("public session --force is accepted only for reset", async () => {
+  let stdout = "";
+  const code = await runSessionCli(["recover", "--agent", "cli_recoverForceA1", "--reason", "context-overflow", "--json", "--force"],
+    { ...process.env }, { io: { stdout: (value) => { stdout += value; }, stderr() {} } });
+  assert.equal(code, 1);
+  const result = JSON.parse(stdout);
+  assert.equal(result.code, "invalid_arguments");
+  assert.match(result.error, /--force is only valid for session reset/);
+});
+
 test("public session reset preserves a truthful reconnect refusal projection", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-session-cli-refusal-"));
   const agentId = "cli_resetRefusedA1";

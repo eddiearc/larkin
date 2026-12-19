@@ -167,6 +167,18 @@ export function projectInboxEnvelope(
   };
 }
 
+/**
+ * Whether an Inbox row is backlog that wakes the Agent. A Feishu message row carries
+ * `wake: true` only when it woke the Agent; a group message without the required @
+ * is kept for context and never wakes it. Host-generated rows (reminder, interaction,
+ * document_comment, redelivery, agent_wake) carry a `kind` and always wake it.
+ */
+export function inboxRowWakesAgent(row: unknown): boolean {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+  const candidate = row as { wake?: unknown; kind?: unknown };
+  return candidate.wake === true || (typeof candidate.kind === "string" && candidate.kind.length > 0);
+}
+
 /** Return an allowlisted canonical target when the envelope is locatable. */
 export function targetOfInboxEnvelope(envelope: InboxEnvelope | null | undefined): string | null {
   try { return targetKeyOfInboxEnvelope(envelope); }

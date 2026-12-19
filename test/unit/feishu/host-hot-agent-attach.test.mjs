@@ -369,3 +369,61 @@ test("HostShell hot update failure rolls back only the target Agent", async () =
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a hot-attached Agent keeps the session and status its Runtime reports while starting", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-hot-session-"));
+  fs.chmodSync(root, 0o700);
+  const existing = configFor(root, "cli_hotSessionExistingA1");
+  const added = configFor(root, "cli_hotSessionAddedB2");
+  const subscribers = [];
+  const runtimeHost = {
+    // Like codex app-server: the fresh thread exists before start() returns, so its events
+    // arrive while the Agent is still attaching.
+    async start(configs) {
+      for (const config of configs) for (const listener of subscribers) {
+        listener({ type: "session", agentId: config.agentId, runtime: "codex", sessionId: `thread-${config.agentId}`, launchId: "launch-1" });
+        listener({ type: "agent-status", agentId: config.agentId, status: "active", readiness: { runtime: "codex", state: "ready" } });
+      }
+    },
+    async stop() {}, async shutdown() {},
+    async deliver() { return { status: "accepted", deliveryId: "delivery" }; },
+    subscribe(listener) { subscribers.push(listener); return () => {}; },
+  };
+  const channelPackage = { createLarkChannel(options) {
+    const channel = {
+      options, handlers: null,
+      botIdentity: { openId: `ou_${options.appId}`, name: options.appId },
+      rawClient: { async request() { return { bot: { open_id: `ou_${options.appId}`, app_name: options.appId } }; } },
+      dispatcher: { register() {} },
+      on(handlers) { channel.handlers = handlers; },
+      async connect() {}, async disconnect() {}, async updateCard() {},
+    };
+    return channel;
+  } };
+  fs.writeFileSync(path.join(root, "config.json"), `${JSON.stringify({
+    version: 4, serverId: "server-hot-session", mentionPolicy: "require", activeAgent: existing.agentId,
+    agents: {
+      [existing.agentId]: { runtime: "codex", model: "gpt-5.6" },
+      [added.agentId]: { runtime: "codex", model: "gpt-5.6" },
+    },
+  })}\n`, { mode: 0o600 });
+  const shell = createHostShell({
+    env: { ...process.env, LARKIN_HOME: root, LARKIN_CONFIG_DIR: root, LARKIN_SERVER_ID: "server-hot-session",
+      LARKIN_AGENTS_CONFIG: JSON.stringify([existing]), LARKIN_INBOUND_DROUGHT_SEC: "0" },
+    runtimeHost, channelPackage, eventSourceStartDelayMs: 0,
+  });
+  try {
+    await shell.start();
+    for (let index = 0; index < 100; index += 1) {
+      try { assert.equal(await shell.upsertAgent(added), "added"); break; }
+      catch (error) { if (!/尚未就绪/.test(String(error)) || index === 99) throw error; await new Promise((resolve) => setTimeout(resolve, 5)); }
+    }
+    const store = createAgentStateStore(root, added.agentId);
+    assert.equal(store.readJson("agentState", {}).sessions?.codex, `thread-${added.agentId}`,
+      "the session reported during attach is saved, so a restart resumes it");
+    assert.equal(store.readJson("status", {}).runtimeReadiness?.state, "ready");
+  } finally {
+    await shell.shutdown("test");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

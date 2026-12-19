@@ -490,7 +490,7 @@ test("RuntimeHost fresh reset refuses busy and canonical Inbox backlog without m
   const session = new FakeSession();
   const store = {
     readJson(_key, fallback) { return fallback; },
-    readNdjson() { return [{ message_id: "om_pending" }]; },
+    readNdjson() { return [{ message_id: "om_pending", wake: true }]; },
     writeJson() {},
     withInboxTransaction(operation) { return operation(); },
   };
@@ -526,7 +526,7 @@ test("RuntimeHost aborts a staged reset when Inbox arrival or turn start races c
     await host.start([{ agentId, name: "race", runtime: "codex", model: "model", workspaceDir: "/tmp" }]);
     const inboxRace = host.resetSession(agentId);
     await new Promise((resolve) => setImmediate(resolve));
-    store.appendNdjson("inbox", { message_id: "om_raced", target: "chat:oc_race" });
+    store.appendNdjson("inbox", { message_id: "om_raced", target: "chat:oc_race", wake: true });
     release();
     await assert.rejects(inboxRace, (error) => error.code === "inbox_backlog");
     assert.deepEqual(old.closes, []);
@@ -2055,6 +2055,106 @@ test("session reset explicitly clears a scheduled turn-end retry when Inbox stat
     assert.equal(sessions[1].prompts.length, 0, "reset must clear the pending turn-end retry timer");
   } finally {
     await host.shutdown("turn-end reset cancellation test complete");
+  }
+});
+
+function inMemoryResetStore(initialRows) {
+  const state = { records: { version: 1, records: [] }, inboxRows: structuredClone(initialRows) };
+  state.store = {
+    withInboxTransaction(operation) { return operation(); },
+    readJson(_key, fallback) { return structuredClone(state.records ?? fallback); },
+    writeJson(_key, value) { state.records = structuredClone(value); },
+    readNdjson() { return structuredClone(state.inboxRows); },
+  };
+  return state;
+}
+
+test("session reset ignores Inbox rows that never wake the Agent", async () => {
+  const state = inMemoryResetStore([
+    { message_id: "om_quiet_group", chat_id: "oc_quiet", target: "chat:oc_quiet", content: "no @, kept for context" },
+  ]);
+  const sessions = [new FakeSession(), new FakeSession()];
+  let creates = 0;
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return sessions[creates++]; } }),
+    promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => state.store,
+  });
+  const config = { agentId: "cli_quietResetA1", name: "quiet-reset", runtime: "codex", model: "g", workspaceDir: "/tmp" };
+  try {
+    await host.start([config]);
+    const result = await host.resetSession(config.agentId);
+    assert.equal(result.generationChanged, true);
+    assert.equal(result.pendingCount, 0);
+    assert.equal(result.rearmedCount, 0);
+    assert.deepEqual(sessions[0].closes, ["fresh session reset committed"]);
+    assert.equal(state.inboxRows.length, 1, "the non-waking row stays in the Inbox");
+  } finally {
+    await host.shutdown("quiet reset test complete");
+  }
+});
+
+test("forced session reset keeps waking backlog and hands it to the fresh session", async () => {
+  const waking = { message_id: "om_force_waking", chat_id: "oc_force", target: "chat:oc_force", content: "please handle", wake: true };
+  const quiet = { message_id: "om_force_quiet", chat_id: "oc_force", target: "chat:oc_force", content: "no @" };
+  const state = inMemoryResetStore([waking, quiet]);
+  const sessions = [new FakeSession(), new FakeSession()];
+  let creates = 0;
+  const scheduler = new FakeTurnEndRetryScheduler();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return sessions[creates++]; } }),
+    promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => state.store,
+    turnEndRetryPolicy: { baseDelayMs: 300, maxDelayMs: 300 },
+    turnEndRetryScheduler: scheduler,
+  });
+  const config = { agentId: "cli_forceResetA1", name: "force-reset", runtime: "codex", model: "g", workspaceDir: "/tmp" };
+  try {
+    await host.start([config]);
+    await host.deliver(config.agentId, waking);
+    assert.equal(sessions[0].prompts.length, 1);
+    // The old session ends its turn without polling, so the message is still owed.
+    sessions[0].emit({ type: "turn-start", turnId: "old-turn" });
+    sessions[0].emit({ type: "turn-end", turnId: "old-turn" });
+
+    await assert.rejects(host.resetSession(config.agentId), (error) => error.code === "inbox_backlog" && error.pendingCount === 1);
+    assert.deepEqual(sessions[0].closes, [], "a refused ordinary reset changes nothing");
+
+    const result = await host.resetSession(config.agentId, { force: true });
+    assert.equal(result.generationChanged, true);
+    assert.equal(result.pendingCount, 1, "only the waking row is backlog");
+    assert.equal(result.rearmedCount, 1);
+    assert.deepEqual(sessions[0].closes, ["fresh session reset committed"]);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sessions[1].prompts.length, 1, "the fresh session is woken for the kept message");
+    assert.equal(sessions[0].prompts.length, 1, "the old session receives nothing more");
+    assert.deepEqual(state.inboxRows.map((row) => row.message_id), ["om_force_waking", "om_force_quiet"],
+      "every Inbox row is kept until the fresh session polls it");
+    const record = state.records.records.find((candidate) => candidate.messageId === "om_force_waking");
+    assert.equal(record.status, "accepted", "the delivery is acknowledged only by the fresh session");
+    await scheduler.advance(300);
+    assert.equal(sessions[1].prompts.length, 1, "the old turn-end retry does not fire again");
+  } finally {
+    await host.shutdown("forced reset test complete");
+  }
+});
+
+test("forced session reset still refuses while a turn is running", async () => {
+  const state = inMemoryResetStore([
+    { message_id: "om_force_busy", chat_id: "oc_force_busy", target: "chat:oc_force_busy", content: "owed", wake: true },
+  ]);
+  const session = new FakeSession();
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
+    promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => state.store,
+  });
+  const config = { agentId: "cli_forceBusyA1", name: "force-busy", runtime: "codex", model: "g", workspaceDir: "/tmp" };
+  try {
+    await host.start([config]);
+    session.emit({ type: "turn-start", turnId: "running" });
+    await assert.rejects(host.resetSession(config.agentId, { force: true }), (error) => error.code === "agent_busy");
+    assert.deepEqual(session.closes, []);
+    assert.equal(state.inboxRows.length, 1);
+  } finally {
+    await host.shutdown("forced busy reset test complete");
   }
 });
 

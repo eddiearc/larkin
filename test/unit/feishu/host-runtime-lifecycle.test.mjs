@@ -855,8 +855,17 @@ test("channel options disable inbound message merging (issue #88)", async () => 
     const deadline = Date.now() + 2_000;
     while (!channelCreated && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.equal(channelCreated, true);
-    assert.deepEqual(capturedOptions.batch, { text: { delayMs: 0 } },
-      "必须关闭 SDK 防抖批量合并，逐条投递以保持身份与内容同源（#88/#66）");
+    assert.equal(capturedOptions.batch, undefined,
+      "顶层 batch 会被 @larksuite/channel 静默忽略，禁止再传顶层 batch");
+    assert.deepEqual(capturedOptions.safety, {
+      batch: { text: { delayMs: 0 }, media: { delayMs: 0 } },
+      chatQueue: { mergeWhileBusy: false },
+    },
+      "必须通过 safety.batch/chatQueue 关闭 SDK 防抖批量合并，逐条投递以保持身份与内容同源（#88/#66）");
+    assert.equal(typeof capturedOptions.cache?.get, "function",
+      "必须为每个 channel 传入独立 cache 实例，避免同进程多 bot 共用 node-sdk internalCache");
+    assert.equal(typeof capturedOptions.cache?.set, "function",
+      "必须为每个 channel 传入独立 cache 实例，避免同进程多 bot 共用 node-sdk internalCache");
   } finally {
     await host.shutdown("issue88 test complete");
     fs.rmSync(root, { recursive: true, force: true });

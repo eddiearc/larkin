@@ -965,3 +965,80 @@ test("HostShell keeps the prior readiness when the Runtime refuses a session res
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("HostShell session reset succeeds without --force when a consumed waking row remains in the store", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-host-reset-consumed-"));
+  const agentId = "cli_hostResetConsumedA1";
+  const stateDir = path.join(root, "state", "agents", agentId);
+  const store = createAgentStateStore(root, agentId);
+  store.writeJson("agentState", { sessions: {} });
+  const consumedRow = { message_id: "om_host_consumed_retained", chat_id: "oc_host_consumed", content: "handled", wake: true };
+  store.appendNdjson("inbox", consumedRow);
+  let sessionCount = 0;
+  const sessions = [];
+  const runtimeHost = createRuntimeHost({
+    adapterFor: () => ({
+      id: "codex",
+      capabilities: {},
+      async createSession() {
+        const id = `consumed-session-${++sessionCount}`;
+        const listeners = new Set();
+        const session = {
+          sessionId: id,
+          subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+          emit(event) { for (const listener of listeners) listener(event); },
+          async prompt(input) { return { status: "accepted", inputId: input.inputId }; },
+          async busyInput(input) { return { status: "accepted", inputId: input.inputId }; },
+          async cancel() {},
+          async close() {},
+        };
+        sessions.push(session);
+        return session;
+      },
+    }),
+    promptBuilder: new ContextPromptBuilder(),
+    stateStoreFor: () => store,
+    assertOfficialCliReady: () => {},
+  });
+  const agent = { agentId, name: agentId, runtime: "codex", model: "gpt-5.6",
+    feishuAppId: agentId, feishuAppSecret: "fixture", feishuProfile: agentId, feishuDomain: "https://open.feishu.cn",
+    workspaceDir: path.join(root, "agents", agentId), stateDir };
+  const env = { LARKIN_HOME: root, LARKIN_CONFIG_DIR: root, LARKIN_SERVER_ID: "server-reset-consumed",
+    LARKIN_AGENTS_CONFIG: JSON.stringify([agent]), LARKIN_INBOUND_DROUGHT_SEC: "0" };
+  const channelPackage = { createLarkChannel() { return {
+    botIdentity: { openId: "ou_reset_consumed", name: "Reset Consumed" }, rawClient: null, dispatcher: { register() {} }, on() {},
+    async connect() {}, async disconnect() {},
+  }; } };
+  const host = createHostShell({
+    env, runtimeHost, channelPackage, eventSourceStartDelayMs: 0, redeliveryDelayMs: 60_000,
+    managedCliForAgent: testManagedCli, stateStoreForImpl: () => store, logImpl: () => {},
+  });
+  try {
+    await host.start();
+    const deadline = Date.now() + 1_000;
+    while (store.readJson("status", {}).connectedVia !== "channel" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    await runtimeHost.deliver(agentId, consumedRow);
+    // Mark the delivery consumed on disk while retaining the Inbox row in inbox.ndjson.
+    const ledger = store.readJson("runtimeDeliveries", { version: 1, records: [] });
+    store.writeJson("runtimeDeliveries", {
+      ...ledger,
+      records: ledger.records.map((record) => record.messageId === consumedRow.message_id
+        ? { ...record, status: "consumed" } : record),
+    });
+    sessions[0].emit({ type: "turn-start", turnId: "host-consumed-turn" });
+    sessions[0].emit({ type: "turn-end", turnId: "host-consumed-turn" });
+    const result = await host.resetSession(agentId, 500);
+    assert.equal(result.resetCommitted, true);
+    assert.equal(result.generationChanged, true);
+    assert.equal(result.sessionChanged, true);
+    assert.equal(result.pendingCount, 0);
+    assert.equal(result.rearmedCount, 0);
+    assert.equal(result.backlogReplayed, false);
+    assert.equal(result.readyForFreshScenario, true);
+  } finally {
+    await host.shutdown("reset consumed retained test complete");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

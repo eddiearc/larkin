@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { agentCliPromptCapabilities } from "../agent/agent-cli-capabilities.js";
 import { auditReminderDelivery } from "../agent/reminder-delivery-audit.js";
-import { inboxRowWakesAgent, isCanonicalInboxTarget, targetKeyOfInboxEnvelope } from "../agent/inbox-projection.js";
+import { consumedDeliveryMessageIds, inboxRowIsUnconsumedWakingBacklog, isCanonicalInboxTarget, targetKeyOfInboxEnvelope } from "../agent/inbox-projection.js";
 import type { ContextOverflowRearmResult, InboxDeliverySourceResolution } from "../agent/agent-state-store.js";
 import { SpanKind } from "@opentelemetry/api";
 import type { ContextPromptBuilder, PreviousSessionRef } from "../agent/context-prompt.js";
@@ -1915,10 +1915,24 @@ export function createRuntimeHost(options: {
       if (agent.busy || agent.turnInProgress || agent.submitting || agent.starting) {
         throw new RuntimeSessionResetError("agent_busy", `Agent ${agentId} is not idle`);
       }
+      const reconcileDiskDeliveriesUnlocked = (): DeliveryRecord[] => {
+        if (!agent.stateStore) return [];
+        const external = agent.stateStore.readJson<DeliveryFile>("runtimeDeliveries", { version: 1, records: [] });
+        const records = Array.isArray(external?.records) ? external.records : [];
+        reconcileFile(agent, { version: 1, records });
+        return records;
+      };
       const wakingMessageIdsUnlocked = (): string[] | null => {
+        const diskRecords = reconcileDiskDeliveriesUnlocked();
         const rows = agent.stateStore?.readNdjson?.<Record<string, unknown>>("inbox");
         if (!rows) return null;
-        return rows.filter(inboxRowWakesAgent).map((row) => String(row.message_id ?? ""));
+        const consumed = consumedDeliveryMessageIds(diskRecords);
+        for (const record of agent.records.values()) {
+          if (record.status === "consumed" && record.messageId) consumed.add(record.messageId);
+        }
+        return rows
+          .filter((row) => inboxRowIsUnconsumedWakingBacklog(row, consumed))
+          .map((row) => String(row.message_id ?? ""));
       };
       const countWakingUnlocked = (): number => wakingMessageIdsUnlocked()?.length
         ?? [...agent.records.values()].filter((record) => isActiveDelivery(record.status)).length;

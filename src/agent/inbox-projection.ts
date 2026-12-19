@@ -179,6 +179,34 @@ export function inboxRowWakesAgent(row: unknown): boolean {
   return candidate.wake === true || (typeof candidate.kind === "string" && candidate.kind.length > 0);
 }
 
+/** Collect `messageId`s whose Runtime delivery record is already marked `"consumed"`. */
+export function consumedDeliveryMessageIds(
+  records: Iterable<{ messageId?: unknown; status?: unknown } | null | undefined>,
+): Set<string> {
+  const consumed = new Set<string>();
+  for (const record of records) {
+    if (record && typeof record === "object" && record.status === "consumed"
+      && typeof record.messageId === "string" && record.messageId) {
+      consumed.add(record.messageId);
+    }
+  }
+  return consumed;
+}
+
+/**
+ * Whether an Inbox row is unconsumed backlog that wakes the Agent.
+ * Excludes non-waking context rows and retained rows whose delivery is already consumed.
+ */
+export function inboxRowIsUnconsumedWakingBacklog(
+  row: unknown,
+  consumedMessageIds?: ReadonlySet<string>,
+): boolean {
+  if (!inboxRowWakesAgent(row)) return false;
+  const messageId = typeof (row as { message_id?: unknown }).message_id === "string"
+    ? (row as { message_id: string }).message_id : "";
+  return !messageId || !consumedMessageIds?.has(messageId);
+}
+
 /** Return an allowlisted canonical target when the envelope is locatable. */
 export function targetOfInboxEnvelope(envelope: InboxEnvelope | null | undefined): string | null {
   try { return targetKeyOfInboxEnvelope(envelope); }

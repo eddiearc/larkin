@@ -2158,6 +2158,81 @@ test("forced session reset still refuses while a turn is running", async () => {
   }
 });
 
+test("session reset ignores consumed waking Inbox rows retained in the store", async () => {
+  const consumedRow = { message_id: "om_consumed_retained", chat_id: "oc_consumed", target: "chat:oc_consumed", content: "already handled", wake: true };
+  const quietRow = { message_id: "om_consumed_quiet", chat_id: "oc_consumed", target: "chat:oc_consumed", content: "no @" };
+  const state = inMemoryResetStore([consumedRow, quietRow]);
+  const sessions = [new FakeSession(), new FakeSession()];
+  let creates = 0;
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return sessions[creates++]; } }),
+    promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => state.store,
+  });
+  const config = { agentId: "cli_consumedResetA1", name: "consumed-reset", runtime: "codex", model: "g", workspaceDir: "/tmp" };
+  try {
+    await host.start([config]);
+    await host.deliver(config.agentId, consumedRow);
+    sessions[0].emit({ type: "turn-start", turnId: "consumed-turn" });
+    sessions[0].emit({ type: "turn-end", turnId: "consumed-turn" });
+    // Simulate external consumption recorded in runtimeDeliveries after turn-end (before
+    // the background poller runs) while the Inbox row remains retained in the store.
+    state.records = {
+      version: 1,
+      records: state.records.records.map((record) => record.messageId === consumedRow.message_id
+        ? { ...record, status: "consumed" } : record),
+    };
+    const result = await host.resetSession(config.agentId);
+    assert.equal(result.generationChanged, true);
+    assert.equal(result.pendingCount, 0);
+    assert.equal(result.rearmedCount, 0);
+    assert.deepEqual(sessions[0].closes, ["fresh session reset committed"]);
+    assert.equal(sessions[1].prompts.length, 0, "consumed row must not be replayed to the fresh session");
+    assert.equal(state.records.records.find((r) => r.messageId === consumedRow.message_id)?.status, "consumed");
+  } finally {
+    await host.shutdown("consumed retained reset test complete");
+  }
+});
+
+test("forced session reset re-arms only unconsumed waking backlog when consumed rows are also retained", async () => {
+  const consumedRow = { message_id: "om_mix_consumed", chat_id: "oc_mix", target: "chat:oc_mix", content: "already done", wake: true };
+  const pendingRow = { message_id: "om_mix_pending", chat_id: "oc_mix", target: "chat:oc_mix", content: "still owed", wake: true };
+  const state = inMemoryResetStore([consumedRow, pendingRow]);
+  const sessions = [new FakeSession(), new FakeSession()];
+  let creates = 0;
+  const host = createRuntimeHost({
+    adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return sessions[creates++]; } }),
+    promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => state.store,
+  });
+  const config = { agentId: "cli_mixedResetA1", name: "mixed-reset", runtime: "codex", model: "g", workspaceDir: "/tmp" };
+  try {
+    await host.start([config]);
+    await host.deliver(config.agentId, consumedRow);
+    await host.deliver(config.agentId, pendingRow);
+    // Only consumedRow is marked consumed in the durable ledger; both rows remain in inbox.
+    state.records = {
+      version: 1,
+      records: state.records.records.map((record) => record.messageId === consumedRow.message_id
+        ? { ...record, status: "consumed" } : record),
+    };
+    sessions[0].emit({ type: "turn-start", turnId: "mix-turn" });
+    sessions[0].emit({ type: "turn-end", turnId: "mix-turn" });
+
+    await assert.rejects(host.resetSession(config.agentId),
+      (error) => error.code === "inbox_backlog" && error.pendingCount === 1);
+
+    const result = await host.resetSession(config.agentId, { force: true });
+    assert.equal(result.generationChanged, true);
+    assert.equal(result.pendingCount, 1);
+    assert.equal(result.rearmedCount, 1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sessions[1].prompts.length, 1, "only the unconsumed waking row is replayed");
+    assert.equal(state.records.records.find((r) => r.messageId === consumedRow.message_id)?.status, "consumed");
+    assert.equal(state.records.records.find((r) => r.messageId === pendingRow.message_id)?.status, "accepted");
+  } finally {
+    await host.shutdown("mixed consumed/pending forced reset test complete");
+  }
+});
+
 test("shutdown explicitly clears a scheduled turn-end retry", async () => {
   const session = new FakeSession();
   const scheduler = new FakeTurnEndRetryScheduler();

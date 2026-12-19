@@ -37,31 +37,35 @@ function reportFindingToControlledSink(audit, finding, traceFile) {
   });
 }
 
-test("audit registry retains only originally wake=true human group/topic targets with their om_ anchor", () => {
+test("audit registry retains only originally wake=true group/topic targets, from people and other bots alike, with their om_ anchor", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-inbox-audit-"));
   try {
     const file = inboxAuditRegistryFile(root);
     assert.equal(observeInboxAuditTarget(file, "cli_audit", { ...WAKE, message_id: "om_chat" }), true);
     assert.equal(observeInboxAuditTarget(file, "cli_audit", { ...WAKE, source_seq: 2, thread_id: "omt_topic", message_id: "om_topic" }), true);
     assert.equal(observeInboxAuditTarget(file, "cli_audit", { ...WAKE, chat_type: "p2p", message_id: "om_dm" }), false);
-    assert.equal(observeInboxAuditTarget(file, "cli_audit", { ...WAKE, _sender_is_bot: true, message_id: "om_bot" }), false);
+    assert.equal(observeInboxAuditTarget(file, "cli_audit", { ...WAKE, chat_id: "oc_botAudit1", _sender_is_bot: true, message_id: "om_bot" }), true,
+      "another bot's woken group message is audited like a person's");
+    assert.equal(observeInboxAuditTarget(file, "cli_audit", { ...WAKE, chat_id: "oc_botAudit2", _sender_is_bot: true, wake: false, message_id: "om_bot_quiet" }), false,
+      "another bot's unwoken message stays out of audit like a person's");
     assert.equal(observeInboxAuditTarget(file, "cli_audit", { ...WAKE, wake: false, message_id: "om_unmentioned" }), false, "require unmentioned traffic must not enter audit");
     assert.equal(observeInboxAuditTarget(file, "cli_audit", { ...WAKE, wake: undefined, message_id: "om_missing_wake" }), false);
     const audit = readInboxAuditTargets(file, "cli_audit");
-    assert.equal(audit.targets.length, 2);
+    assert.equal(audit.targets.length, 3);
+    assert.equal(audit.targets.some((row) => row.target === "chat:oc_botAudit1" && row.anchor === "om_bot"), true);
     assert.equal(audit.targets.every((row) => row.target.startsWith("chat:") || row.target.startsWith("thread:")), true);
     assert.equal(audit.targets.some((row) => row.target === `thread:${CHAT}:omt_topic` && row.anchor === "om_topic"), true);
     assert.equal(audit.targets.every((row) => /^1\. Read this /.test(row.instruction) && /audit complete --receipt .* --outcome handled/.test(row.instruction)), true);
     const topic = audit.targets.find((row) => row.target.startsWith("thread:"));
-    const chat = audit.targets.find((row) => row.target.startsWith("chat:"));
+    const chat = audit.targets.find((row) => row.target === `chat:${CHAT}`);
     assert.match(topic.instruction, /\+threads-messages-list --thread omt_topic /);
     assert.match(topic.instruction, /\+messages-reply --message-id <om_id> --text '<reply>' --reply-in-thread --json/);
     assert.match(topic.instruction, /2\. Answer each finding/);
-    assert.match(audit.steps, /unanswered human ask/);
+    assert.match(audit.steps, /unanswered ask from a person or another bot/);
     assert.match(chat.instruction, new RegExp(`\\+chat-messages-list --chat-id ${CHAT} `));
     assert.match(chat.instruction, /\+messages-reply --message-id <om_id> --text '<reply>' --json/);
     assert.match(audit.steps, /only way a reply reaches the chat/);
-    assert.doesNotMatch(chat.instruction, /unanswered human ask/, "the finding definition is stated once, in steps");
+    assert.doesNotMatch(chat.instruction, /unanswered ask/, "the finding definition is stated once, in steps");
     assert.equal(audit.no_finding, "stay_silent");
     for (let index = 0; index < MAX_INBOX_AUDIT_TARGETS + 2; index += 1) {
       observeInboxAuditTarget(file, "cli_other", { ...WAKE, chat_id: `oc_${index}a`, message_id: `om_other${index}` });

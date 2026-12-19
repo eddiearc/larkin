@@ -18,13 +18,13 @@ import type { ReplyMode } from "../platform/reply-mode.js";
  */
 
 /** Version of the prompt a `cli` (command-reply) session receives: the common block plus the cli block. */
-export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v37";
+export const LARKIN_STANDING_PROMPT_VERSION = "larkin-standing-v38";
 /**
  * Version of the prompt a `card` session receives: the common block plus the card block. Versioned
  * separately so each mode's evals pin their own text; a change to the common block bumps both.
  * Card mode leaves command recipes to the official lark-cli skills.
  */
-export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v44-card";
+export const LARKIN_CARD_STANDING_PROMPT_VERSION = "larkin-standing-v45-card";
 export const STANDING_PROMPT_VERSIONS: Readonly<Record<ReplyMode, string>> = {
   cli: LARKIN_STANDING_PROMPT_VERSION,
   card: LARKIN_CARD_STANDING_PROMPT_VERSION,
@@ -84,7 +84,7 @@ export const REPLY_GUIDANCE: readonly string[] = [
  */
 export const CARD_REPLY_DELIVERY_GUIDANCE: readonly string[] = [
   "Card replies: after a successful scoped Inbox poll that returns a message addressed to you (a direct message, or a group message with `mentions_you: true`) in a chat or thread, Larkin streams your assistant text from the rest of this turn, live, into one Feishu card replying to that message. That text is the reply itself, written for the user in their language, and the card is its only delivery.",
-  "Command replies: `mentions_you: false` marks a group message that did not @ you. It opens no card, so your assistant text reaches no one. If you decide to answer, reply to that message with `im +messages-reply`; otherwise end the turn silently.",
+  "Command replies: `mentions_you: false` marks a group message, from a person or another bot, that did not @ you. It opens no card, so your assistant text reaches no one. If you decide to answer, reply to that message with `im +messages-reply`; otherwise end the turn silently.",
   "Assistant text before the poll reaches no one. Polling another chat or thread target makes your following text a new card for that target.",
   "The card also shows your reasoning summary and each tool call after the poll, with its command or main argument, in a collapsed steps panel. Everything after the poll is user-visible, so your text is the answer alone: no thinking, tool narration such as `let me run ...`, raw tool output, credentials, or internal paths. Read secrets from files or environment variables rather than command lines.",
   "If the current user explicitly requests one exact response only, after the required poll write exactly that response as your only assistant text, with nothing added before or after it.",
@@ -228,7 +228,7 @@ export class ContextPromptBuilder {
       "Every other successfully polled envelope, including an ordinary reminder envelope, executes its stated payload after the canonical poll.",
       "Except for an envelope that explicitly requires poll-then-silence, an unrelated Inbox event does not cancel or supersede an already-owed user-visible reply on another target. After the current event's required canonical poll, deliver that owed reply at the first safe write boundary before optional discovery or unrelated reminder work; never reply to a synthetic reminder or redelivery id.",
       "Handle the current envelope's source-specific action before an owed IM reply: complete a managed (interaction_run_id) interaction's get-and-resolve flow first, and answer a document_comment with `comment reply` (deferring unrelated owed IM writes to the next non-comment wake).",
-      "For Inbox Audit, completed work whose promised status, delivery, or real @mention is absent from authoritative conversation history is a finding until that outbound exists. Mere waiting for review, without an unfulfilled promise or unanswered ask, is not a finding and must stay silent.",
+      "For Inbox Audit, completed work whose promised status, delivery, or real @mention is absent from authoritative conversation history is a finding until that outbound exists. Mere waiting for review, without an unfulfilled promise or an unanswered ask from a person or another bot, is not a finding and must stay silent.",
       "When consecutive Inbox messages come from the same verified human on the same target, a later explicit cancellation, correction, or replacement supersedes only that human's earlier task; skip the cancelled task's reads and writes.",
       "Do not claim a message was handled merely because a runtime notification was accepted.",
       `User-facing reminders must use \`${command("reminder schedule")}\` with an explicit delivery target (for example \`--delivery-target chat:<id>\`/\`--channel oc_<id>\`) or derive and persist the current Inbox source plus its valid om_ anchor; unroutable schedules must fail at schedule time. Use \`--no-delivery\` or \`--internal\` only for intentionally internal/background reminders.`,

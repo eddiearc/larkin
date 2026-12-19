@@ -40,8 +40,13 @@ export interface FeishuInboundEvent {
   _scan_authority: boolean;
 }
 
+/**
+ * Wake rules follow the Slack Bolt `ignoreSelf` default: only this Agent's own messages are dropped,
+ * and every other sender, person or bot, is judged by the same @ and chat require/free rules.
+ */
 export interface WakePolicyInput {
-  senderIsBot: boolean;
+  /** The message was sent by this Agent's own bot. */
+  fromSelf?: boolean;
   mentionedBot: boolean;
   mentionAll: boolean;
   isGroup: boolean;
@@ -51,12 +56,11 @@ export interface WakePolicyInput {
 }
 
 export type WakeReason =
-  | "bot-exact-mention"
-  | "bot-not-exactly-mentioned"
-  | "human-direct-message"
-  | "human-mentioned"
-  | "human-no-mention-chat"
-  | "human-group-not-mentioned";
+  | "self-message"
+  | "direct-message"
+  | "mentioned"
+  | "no-mention-chat"
+  | "group-not-mentioned";
 
 export interface WakeDecision {
   wake: boolean;
@@ -95,21 +99,18 @@ export interface MessageEnvelope {
   parent_channel_type?: "dm" | "channel";
   parent_channel_name?: string;
   /**
-   * Group messages only: true when it @-ed the Agent (or @all), false for a person's message that did
-   * not, which opens no reply card. The standing prompt explains the field once; the content is untouched.
+   * Group messages only: true when it @-ed the Agent (or @all), false for a message, from a person or
+   * another bot, that did not, which opens no reply card. The standing prompt explains the field once; the content is untouched.
    */
   mentions_you?: boolean;
 }
 
 export function decideWake(input: WakePolicyInput): WakeDecision {
-  if (input.senderIsBot) {
-    const wake = input.mentionedBot && !input.mentionAll;
-    return { wake, reason: wake ? "bot-exact-mention" : "bot-not-exactly-mentioned" };
-  }
-  if (!input.isGroup) return { wake: true, reason: "human-direct-message" };
-  if (input.mentionedBot || input.mentionAll) return { wake: true, reason: "human-mentioned" };
-  if (input.mentionPolicy === "free" || input.noMentionChat) return { wake: true, reason: "human-no-mention-chat" };
-  return { wake: false, reason: "human-group-not-mentioned" };
+  if (input.fromSelf) return { wake: false, reason: "self-message" };
+  if (!input.isGroup) return { wake: true, reason: "direct-message" };
+  if (input.mentionedBot || input.mentionAll) return { wake: true, reason: "mentioned" };
+  if (input.mentionPolicy === "free" || input.noMentionChat) return { wake: true, reason: "no-mention-chat" };
+  return { wake: false, reason: "group-not-mentioned" };
 }
 
 export function normalizeChannelMessage(message: ChannelMessage): FeishuInboundEvent {
@@ -200,8 +201,8 @@ export function createMessageEnvelope({
   const timestamp = event.create_time
     ? new Date(Number(event.create_time)).toISOString()
     : new Date().toISOString();
-  const mentionsYou = event.chat_type !== "group" ? undefined
-    : event._mentioned_bot ? true : senderIsBot ? undefined : false;
+  // People and other bots alike: a group message that did not @ this Agent opens no reply card.
+  const mentionsYou = event.chat_type !== "group" ? undefined : event._mentioned_bot;
   return {
     message_id: event.message_id || `m_${crypto.randomBytes(6).toString("hex")}`,
     seq,

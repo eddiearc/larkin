@@ -226,9 +226,9 @@ function parseReceipt(value: string): ReceiptPayload | null {
 }
 
 export function observeInboxAuditTarget(file: string, agentId: string, event: {
-  chat_id?: string; chat_type?: string; thread_id?: string | null; message_id?: string; source_seq?: number; wake?: boolean; _sender_is_bot?: boolean; _scan_authority?: boolean;
+  chat_id?: string; chat_type?: string; thread_id?: string | null; message_id?: string; source_seq?: number; wake?: boolean; _scan_authority?: boolean;
 }, now = new Date()): boolean {
-  if (event.wake !== true || event._scan_authority !== true || event._sender_is_bot !== false || event.chat_type !== "group") return false;
+  if (event.wake !== true || event._scan_authority !== true || event.chat_type !== "group") return false;
   const parsed = parseTarget(event);
   const sourceSeq = typeof event.source_seq === "number" ? event.source_seq : Number.NaN;
   if (!parsed || !Number.isSafeInteger(sourceSeq) || sourceSeq < 1) return false;
@@ -244,9 +244,9 @@ export function observeInboxAuditTarget(file: string, agentId: string, event: {
 
 /** Durable recovery intent, recorded only after the same original wake gate. */
 export function enqueueInboxAuditTargetRetry(file: string, agentId: string, event: {
-  chat_id?: string; chat_type?: string; thread_id?: string | null; message_id?: string; source_seq?: number; wake?: boolean; _sender_is_bot?: boolean; _scan_authority?: boolean;
+  chat_id?: string; chat_type?: string; thread_id?: string | null; message_id?: string; source_seq?: number; wake?: boolean; _scan_authority?: boolean;
 }, now = new Date()): boolean {
-  if (event.wake !== true || event._scan_authority !== true || event._sender_is_bot !== false || event.chat_type !== "group") return false;
+  if (event.wake !== true || event._scan_authority !== true || event.chat_type !== "group") return false;
   const parsed = parseTarget(event);
   const sourceSeq = typeof event.source_seq === "number" ? event.source_seq : Number.NaN;
   if (!parsed || !Number.isSafeInteger(sourceSeq) || sourceSeq < 1) return false;
@@ -273,7 +273,7 @@ export function reconcileInboxAuditTargetRetries(registryFile: string, retryFile
   let recovered = 0;
   for (const row of rows) {
     try {
-      observeInboxAuditTarget(registryFile, row.agent_id, { chat_id: row.chat_id, chat_type: "group", thread_id: row.thread_id, message_id: row.anchor, source_seq: row.source_seq, wake: true, _sender_is_bot: false, _scan_authority: true });
+      observeInboxAuditTarget(registryFile, row.agent_id, { chat_id: row.chat_id, chat_type: "group", thread_id: row.thread_id, message_id: row.anchor, source_seq: row.source_seq, wake: true, _scan_authority: true });
       discardInboxAuditTargetRetry(retryFile, row.agent_id, { chat_id: row.chat_id, thread_id: row.thread_id, message_id: row.anchor, source_seq: row.source_seq });
       recovered += 1;
     } catch { break; }
@@ -284,7 +284,7 @@ export function reconcileInboxAuditTargetRetries(registryFile: string, retryFile
 // Self-contained in both reply modes: the audit turn starts from runtime:reminder, so the explicit
 // reply command is the only delivery path. What counts as a finding is said once, in AUDIT_STEPS;
 // each target carries only its own commands.
-const AUDIT_STEPS = "For each target, read its history, find each finding (an unanswered human ask, or a promised status, result or real @mention that was never sent), answer each with the target's reply command, which is the only way a reply reaches the chat in this turn, then complete its receipt.";
+const AUDIT_STEPS = "For each target, read its history, find each finding (an unanswered ask from a person or another bot, or a promised status, result or real @mention that was never sent), answer each with the target's reply command, which is the only way a reply reaches the chat in this turn, then complete its receipt.";
 
 function instruction(target: InboxAuditTarget, receiptValue: string): string {
   const [kind, chatId, threadId] = target.target.split(":");

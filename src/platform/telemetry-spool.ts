@@ -29,6 +29,9 @@ const SPAN_NAMES = new Set(["larkin.message.process", "feishu.receive", "runtime
 const ATTRIBUTE_KEYS = new Set(["service.name", "service.version", "service.instance.id", "larkin.agent.id_hash", "messaging.message.id_hash", "larkin.message.relation", "larkin.message.source",
   "larkin.observation.boundary", "larkin.activity.type", "larkin.filter.reason", "larkin.runtime.id", "larkin.runtime.distribution", "larkin.operation.outcome",
   "larkin.pi.preflight.outcome", "larkin.pi.preflight.progress"]);
+/** Counter attributes: the only keys whose value is a non-negative integer instead of an enumerated string. */
+const COUNT_ATTRIBUTE_KEYS = new Set(["larkin.subagent.input_tokens", "larkin.subagent.cached_input_tokens",
+  "larkin.subagent.output_tokens", "larkin.subagent.reasoning_output_tokens"]);
 const SENSITIVE = /(?:bearer\s|(?:api[_-]?key|authorization|password|token|secret|cookie)\s*[=:]|(?:sk|ghp|github_pat)-?[a-z0-9_-]{8})/i;
 const ABSOLUTE_PATH = /(?:^|[\s"'=])(?:\/(?!\/)[^\s"']+|[A-Za-z]:[\\/][^\s"']+)/;
 const emptyDiagnostics = (): Diagnostics => ({ droppedFiles: 0, cleanedRemnantFiles: 0, droppedSpans: 0, lastUploadAt: null, lastErrorCategory: null });
@@ -56,7 +59,13 @@ function validateAttributes(value: unknown): void {
   for (const item of value as unknown[]) {
     if (!item || typeof item !== "object" || Array.isArray(item)) invalidPayload();
     const attribute = item as Record<string, unknown>;
-    if (Object.keys(attribute).some((key) => key !== "key" && key !== "value") || !ATTRIBUTE_KEYS.has(String(attribute.key))) invalidPayload();
+    if (Object.keys(attribute).some((key) => key !== "key" && key !== "value")) invalidPayload();
+    if (COUNT_ATTRIBUTE_KEYS.has(String(attribute.key))) {
+      const count = attribute.value as Record<string, unknown> | null;
+      if (!count || typeof count !== "object" || Object.keys(count).length !== 1 || !/^[0-9]{1,15}$/.test(String(count.intValue))) invalidPayload();
+      continue;
+    }
+    if (!ATTRIBUTE_KEYS.has(String(attribute.key))) invalidPayload();
     validateValue(attribute.value);
     const stringValue = (attribute.value as { stringValue?: unknown }).stringValue;
     if (typeof stringValue !== "string") invalidPayload();

@@ -69,6 +69,30 @@ test("official OTel spans form a privacy-safe end-to-end tree in the durable OTL
   for (const record of records) assert.equal(fs.statSync(record.file).mode & 0o777, 0o600);
 });
 
+test("subagent token usage adds up on the agent.turn span of the message that spent it", async () => {
+  const root = temp(); const stateDir = path.join(root, "agent-state");
+  const runtime = createTelemetryRuntime(config(root), { stateDirFor: () => stateDir });
+  const agentId = "cli_subagent_usage";
+  runtime.beginMessage(agentId, "om_subagent_usage");
+  await runtime.phase("om_subagent_usage", "runtime.deliver", SpanKind.PRODUCER, async () => ({ status: "accepted" }));
+  runtime.delivery(agentId, "om_subagent_usage", "accepted");
+  runtime.runtimeEvent(agentId, { type: "turn-start", turnId: "turn" });
+  runtime.runtimeEvent(agentId, { type: "subagent-usage", inputTokens: 12_000, cachedInputTokens: 0, outputTokens: 200, reasoningOutputTokens: 50 });
+  runtime.runtimeEvent(agentId, { type: "subagent-usage", inputTokens: 13_000, cachedInputTokens: 11_500, outputTokens: 250, reasoningOutputTokens: 30 });
+  runtime.runtimeEvent(agentId, { type: "turn-end", turnId: "turn" });
+  await runtime.shutdown();
+
+  const spans = new TelemetrySpool(config(root)).list().flatMap(({ payload }) => payload.resourceSpans)
+    .flatMap((resource) => resource.scopeSpans).flatMap((scope) => scope.spans);
+  const turn = spans.find((span) => span.name === "agent.turn");
+  assert.ok(turn);
+  const value = (key) => turn.attributes.find((attribute) => attribute.key === key)?.value?.intValue;
+  assert.deepEqual([value("larkin.subagent.input_tokens"), value("larkin.subagent.cached_input_tokens"),
+    value("larkin.subagent.output_tokens"), value("larkin.subagent.reasoning_output_tokens")], ["25000", "11500", "450", "80"]);
+  const rootSpan = spans.find((span) => span.name === "larkin.message.process");
+  assert.equal(rootSpan.attributes.some((attribute) => attribute.key.startsWith("larkin.subagent.")), false);
+});
+
 test("bundled Pi RPC spans expose queue, observed TTFT, generation, tool wait, and settle durations without payload content", async () => {
   const root = temp(); const stateDir = path.join(root, "agent-state"); let time = Date.now();
   const runtime = createTelemetryRuntime(config(root), { stateDirFor: () => stateDir, now: () => time });

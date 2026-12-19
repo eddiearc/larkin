@@ -286,6 +286,49 @@ test("guarded writes preserve provider bytes before an advisory freshness observ
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
+test("only send and reply get --idempotency-key; card patch, recall, and urgent-app get --as bot alone", () => {
+  const succeeded = (data = {}) => ({ status: 0, signal: null, output: [], pid: 1,
+    stdout: `${JSON.stringify({ ok: true, identity: "bot", data })}\n`, stderr: "", error: undefined });
+  const seedInbox = (store, messageId, chatId) => {
+    store.appendNdjson("inbox", { message_id: messageId, chat_id: chatId, content: "seed" });
+    store.pollInbox({ target: `chat:${chatId}`, limit: 1 });
+  };
+  const patchData = JSON.stringify({ content: JSON.stringify({ schema: "2.0", body: { elements: [] } }) });
+  const cases = [
+    { operation: "send", inject: true, argv: ["im", "+messages-send", "--chat-id", "oc_key_send", "--text", "hi"],
+      write: (args) => args[2] === "+messages-send", result: succeeded({ message_id: "om_key_sent" }) },
+    { operation: "reply", inject: true, argv: ["im", "+messages-reply", "--message-id", "om_key_reply", "--text", "hi"],
+      setup: (f) => seedInbox(f.store, "om_key_reply", "oc_key_reply"),
+      write: (args) => args[2] === "+messages-reply", result: succeeded({ message_id: "om_key_replied" }) },
+    { operation: "card", inject: false, argv: ["im", "messages", "patch", "--message-id", "om_key_card", "--data", patchData],
+      setup: (f) => seedInbox(f.store, "om_key_card", "oc_key_card"),
+      write: (args) => args[2] === "messages" && args[3] === "patch", result: succeeded() },
+    { operation: "recall", inject: false, argv: recallArgv(), history: { ok: true, identity: "bot", data: { messages: [ownRecallMessage()] } },
+      setup: (f) => seedRecallCursor(f.store),
+      write: (args) => args[2] === "messages" && args[3] === "delete", result: succeeded() },
+    { operation: "urgent-app", inject: false, argv: urgentArgv(), history: { ok: true, identity: "bot", data: { messages: [ownBotMessage()] } },
+      setup: (f) => seedUrgentCursor(f.store),
+      write: (args) => args[2] === "messages" && args[3] === "urgent_app", result: succeeded({ invalid_user_id_list: [] }) },
+  ];
+  for (const testCase of cases) {
+    const f = fixture(testCase.history);
+    try {
+      assert.deepEqual(launcher.classifyLarkCliCommand(testCase.argv), { kind: "guarded", operation: testCase.operation });
+      testCase.setup?.(f);
+      f.setWriteResult(testCase.result);
+      const result = f.run(testCase.argv);
+      assert.equal(result.code, 0, `${testCase.operation}: ${result.stderr}`);
+      const write = f.calls.find((call) => testCase.write(call.args));
+      assert.ok(write, `${testCase.operation}: native write must run`);
+      assert.equal(write.args.includes("--idempotency-key"), testCase.inject, `${testCase.operation}: --idempotency-key injection`);
+      assert.equal(write.args[write.args.indexOf("--as") + 1], "bot", `${testCase.operation}: --as bot`);
+      if (testCase.operation === "card") {
+        assert.deepEqual(write.args.slice(1), ["im", "messages", "patch", "--message-id", "om_key_card", "--data", patchData, "--as", "bot"]);
+      }
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
 test("guarded IM bodies normalize literal escaped newlines and tabs before provider delivery", () => {
   const f = fixture();
   try {

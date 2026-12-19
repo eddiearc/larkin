@@ -154,6 +154,42 @@ function protectedOperations(argv: readonly string[]): ProtectedOperation[] {
   return operations;
 }
 
+/**
+ * The one raw `lark-cli api` call an Agent may make: uploading a local file as a spreadsheet
+ * attachment (POST /open-apis/drive/v1/medias/upload_all with parent_type=sheet_file), which
+ * `sheets +cells-set` then writes as type=attachment. Official lark-cli has no typed command for
+ * it (`drive +upload` only targets a folder or wiki node). It is an allowlist, so any raw call
+ * added later stays denied. The body must be inline JSON so its parent_type can be checked;
+ * identity stays bot because the Agent's lark-cli config is bot-only and --as user is denied.
+ */
+const RAW_API_SHEET_UPLOAD = ["api", "POST", "/open-apis/drive/v1/medias/upload_all"] as const;
+const RAW_API_SHEET_UPLOAD_FLAGS = new Set(["--data", "--file", "--as", "--format", "--jq", "-q"]);
+const RAW_API_SHEET_UPLOAD_SWITCHES = new Set(["--dry-run", "--json"]);
+
+function isAllowedRawApi(argv: readonly string[]): boolean {
+  if (argv.includes("--")) return false;
+  const positionals: string[] = [];
+  const flags = new Map<string, string>();
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (!argument.startsWith("-")) { positionals.push(argument); continue; }
+    if (RAW_API_SHEET_UPLOAD_SWITCHES.has(argument)) continue;
+    const equals = argument.indexOf("=");
+    const flag = equals > 0 ? argument.slice(0, equals) : argument;
+    if (!RAW_API_SHEET_UPLOAD_FLAGS.has(flag) || flags.has(flag)) return false;
+    const value = equals > 0 ? argument.slice(equals + 1) : argv[++index];
+    if (value === undefined) return false;
+    flags.set(flag, value);
+  }
+  if (positionals.length !== RAW_API_SHEET_UPLOAD.length || !exactPath(positionals, RAW_API_SHEET_UPLOAD)) return false;
+  if (!flags.get("--file")) return false;
+  let body: unknown;
+  try { body = JSON.parse(flags.get("--data") ?? ""); } catch { return false; }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const { parent_type: parentType, parent_node: parentNode } = body as Record<string, unknown>;
+  return parentType === "sheet_file" && typeof parentNode === "string" && parentNode.length > 0;
+}
+
 function uniqueProtectedOperation(operations: readonly ProtectedOperation[], expected: ProtectedOperation): boolean {
   return operations.length === 1 && operations[0] === expected;
 }
@@ -260,9 +296,12 @@ export function classifyLarkCliCommand(argv: readonly string[]): LarkCliCommandD
       ? { kind: "denied", reason: "该 IM forwarding 入口无法建立 Runtime target binding；请先用 larkin inbox poll 读取目标，再使用受保护的 +messages-send/+messages-reply" }
       : noncanonicalProtectedDecision();
   }
-  if (command === "api") return uniqueProtectedOperation(protectedPaths, "api")
-    ? { kind: "denied", reason: "generic API 会旁路 Runtime identity/freshness policy" }
-    : noncanonicalProtectedDecision();
+  if (command === "api") {
+    if (!uniqueProtectedOperation(protectedPaths, "api")) return noncanonicalProtectedDecision();
+    return isAllowedRawApi(argv)
+      ? { kind: "passthrough" }
+      : { kind: "denied", reason: "generic API 会旁路 Runtime identity/freshness policy；只放行 sheet 附件上传：api POST /open-apis/drive/v1/medias/upload_all --data '{\"parent_type\":\"sheet_file\",\"parent_node\":\"<spreadsheet_token>\",...}' --file <path>" };
+  }
   if (protectedPaths.length > 0) return noncanonicalProtectedDecision();
   return { kind: "passthrough" };
 }

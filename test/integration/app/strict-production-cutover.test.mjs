@@ -657,11 +657,11 @@ test("host exits nonzero and records status when channel authentication fails; n
     fs.mkdirSync(stateDir, { recursive: true });
     const preload = path.join(temp, "channel-failure.cjs");
     fs.writeFileSync(preload, `
-const Module=require("node:module"); const cp=require("node:child_process"); const fs=require("node:fs"); const {EventEmitter}=require("node:events"); const {PassThrough}=require("node:stream"); const original=Module._load;
-Module._load=function(request,parent,isMain){ if(request==="@larksuite/channel") return {createLarkChannel(){ return {on(){},dispatcher:{register(){}},connect(){return Promise.reject(new Error("unauthorized secret"));},disconnect(){return new Promise(()=>{});},rawClient:null,botIdentity:null}; }}; return original.call(this,request,parent,isMain); };
+const cp=require("node:child_process"); const fs=require("node:fs"); const {EventEmitter}=require("node:events"); const {PassThrough}=require("node:stream");
 cp.spawn=function(command,args){ fs.appendFileSync(process.env.SPAWN_MARKER,JSON.stringify({command,args})+"\\n"); const c=new EventEmitter(); c.stdout=new PassThrough(); c.kill=()=>{}; return c; };
 cp.execFile=function(_c,_a,_o,cb){ cb(new Error("mocked"),"",""); };
 require("node:module").syncBuiltinESMExports();
+module.exports={createLarkChannel(){ return {on(){},dispatcher:{register(){}},connect(){return Promise.reject(new Error("failed to get tenant_access_token, code: 10014, msg: app secret invalid"));},disconnect(){return new Promise(()=>{});},rawClient:null,botIdentity:null}; }};
 `);
     const agents = [{ name: APP, agentId: APP, feishuAppId: APP, feishuProfile: APP, runtime: "codex", model: "gpt", workspaceDir, stateDir, larkConfigDir: path.join(root, "lark-cli-config"), feishuAppSecret: "secret", feishuDomain: "https://open.feishu.cn" }];
     const startedAt = Date.now();
@@ -748,8 +748,8 @@ test("dry-run EVENT_FILE injection takes precedence over profile channel startup
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 });
 
-for (const scenario of ["keepalive", "missing-identity"]) {
-  test(`host routes ${scenario} failure through status recording and bounded fatal shutdown`, { timeout: 10_000 }, () => {
+for (const scenario of ["connect-credential", "keepalive-credential"]) {
+  test(`host routes permanent ${scenario} failure through status recording and bounded fatal shutdown without secret leaks`, { timeout: 10_000 }, () => {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), `larkin-strict-channel-${scenario}-`));
     try {
       const root = path.join(temp, "root");
@@ -757,8 +757,9 @@ for (const scenario of ["keepalive", "missing-identity"]) {
       const workspaceDir = path.join(root, "agents", APP);
       const preload = path.join(temp, "channel.cjs");
       fs.writeFileSync(preload, `module.exports={createLarkChannel(options){
-  const channel={on(){},dispatcher:{register(){}},disconnect(){return new Promise(()=>{});},rawClient:null,botIdentity:${scenario === "missing-identity" ? "null" : "{openId:'ou_bot',name:'bot'}"}};
-  channel.connect=function(){${scenario === "keepalive" ? "setTimeout(()=>options.keepalive.onUnrecoverable(new Error('canary-secret')),10); return new Promise(()=>{});" : "return Promise.resolve();"}};
+  const err = Object.assign(new Error("could not resolve bot identity (canary-secret)"), { cause: { response: { data: { code: ${scenario === "connect-credential" ? "10014" : "20005"}, msg: "app secret invalid: canary-secret" } } } });
+  const channel={on(){},dispatcher:{register(){}},disconnect(){return new Promise(()=>{});},rawClient:null,botIdentity:{openId:'ou_bot',name:'bot'}};
+  channel.connect=function(){${scenario === "keepalive-credential" ? "setTimeout(()=>options.keepalive.onUnrecoverable(err),10); return Promise.resolve();" : "return Promise.reject(err);"}};
   return channel;
 }};`);
       const agents = [{ name: APP, agentId: APP, feishuAppId: APP, feishuProfile: APP, runtime: "codex", model: "gpt", workspaceDir, stateDir, larkConfigDir: path.join(root, "lark-cli-config"), feishuAppSecret: "credential-canary", feishuDomain: "https://open.feishu.cn" }];
@@ -769,7 +770,38 @@ for (const scenario of ["keepalive", "missing-identity"]) {
       assert.equal(result.status, 1, result.stderr || result.stdout);
       assert.doesNotMatch(result.stderr + result.stdout, /canary-secret|credential-canary/);
       const status = JSON.parse(fs.readFileSync(path.join(stateDir, "status.json"), "utf8"));
-      assert.match(JSON.stringify(status.recentErrors || []), /channel.*\u4e0d\u53ef\u7528/i);
+      assert.match(JSON.stringify(status.recentErrors || []), /channel.*\u4e0d\u53ef\u7528.*\u8ba4\u8bc1\u5931\u8d25/i);
+    } finally { fs.rmSync(temp, { recursive: true, force: true }); }
+  });
+}
+
+for (const scenario of ["keepalive", "missing-identity"]) {
+  test(`host treats recoverable ${scenario} failure as in-process reconnect without exiting or leaking secrets`, { timeout: 10_000 }, () => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), `larkin-strict-channel-recover-${scenario}-`));
+    try {
+      const root = path.join(temp, "root");
+      const stateDir = path.join(root, "state", "agents", APP);
+      const workspaceDir = path.join(root, "agents", APP);
+      const marker = path.join(temp, "creates");
+      const preload = path.join(temp, "channel.cjs");
+      fs.writeFileSync(preload, `const fs=require("node:fs"); let n=0; module.exports={createLarkChannel(options){
+  n++; fs.appendFileSync(process.env.CREATE_MARKER,"1");
+  const first = n === 1;
+  const channel={on(){},dispatcher:{register(){}},disconnect(){return Promise.resolve();},rawClient:null,botIdentity:${scenario === "missing-identity" ? "first ? null : {openId:'ou_bot',name:'bot'}" : "{openId:'ou_bot',name:'bot'}"}};
+  channel.connect=function(){${scenario === "keepalive" ? "if(first){setTimeout(()=>options.keepalive.onUnrecoverable(new Error('WebSocket handshake timeout canary-secret')),10);} return Promise.resolve();" : "return Promise.resolve();"}};
+  return channel;
+}};`);
+      const agents = [{ name: APP, agentId: APP, feishuAppId: APP, feishuProfile: APP, runtime: "codex", model: "gpt", workspaceDir, stateDir, larkConfigDir: path.join(root, "lark-cli-config"), feishuAppSecret: "credential-canary", feishuDomain: "https://open.feishu.cn" }];
+      const result = spawnSync(process.execPath, ["--eval", `require(${JSON.stringify(path.join(ROOT, "test/support/host-shell-test-harness.cjs"))})`], {
+        cwd: ROOT, encoding: "utf8", timeout: 4_500,
+        env: { ...process.env, HOME: path.join(temp, "home"), LARKIN_HOME: root, LARKIN_CONFIG_DIR: root, LARKIN_SERVER_ID: "server-strict", LARKIN_AGENTS_CONFIG: JSON.stringify(agents), CREATE_MARKER: marker, LARKIN_TEST_EVENT_SOURCE_START_DELAY_MS: "50", LARKIN_TEST_CHANNEL_PACKAGE_MODULE: preload },
+      });
+      assert.equal(result.error?.code, "ETIMEDOUT", result.stderr || result.stdout);
+      assert.ok(fs.readFileSync(marker, "utf8").length >= 2, `recoverable ${scenario} must recreate channel in-process`);
+      assert.doesNotMatch(result.stderr + result.stdout, /canary-secret|credential-canary/);
+      const status = JSON.parse(fs.readFileSync(path.join(stateDir, "status.json"), "utf8"));
+      assert.equal(status.reconnectingAt, null, "recovered channel clears reconnectingAt");
+      assert.ok(status.connectedAt, "recovered channel refreshes connectedAt");
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   });
 }
@@ -795,7 +827,7 @@ test("host disconnects a transiently failed channel before scheduling retry", ()
 });
 
 for (const disconnectMode of ["pending", "reject"]) {
-  test(`host treats transient channel disconnect ${disconnectMode} as fatal and never creates a replacement`, { timeout: 30_000 }, () => {
+  test(`host bounds transient channel disconnect ${disconnectMode} without killing daemon and retries replacement`, { timeout: 15_000 }, () => {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), `larkin-strict-channel-disconnect-${disconnectMode}-`));
     try {
       const root = path.join(temp, "root");
@@ -803,14 +835,14 @@ for (const disconnectMode of ["pending", "reject"]) {
       const workspaceDir = path.join(root, "agents", APP);
       const marker = path.join(temp, "creates");
       const preload = path.join(temp, "channel.cjs");
-      fs.writeFileSync(preload, `const fs=require("node:fs"); module.exports={createLarkChannel(){fs.appendFileSync(process.env.CREATE_MARKER,"1");return {on(){},dispatcher:{register(){}},connect(){return Promise.reject(new Error("temporary network"));},disconnect(){${disconnectMode === "pending" ? "return new Promise(()=>{});" : "return Promise.reject(new Error('disconnect failed'));"}},rawClient:null,botIdentity:null}}};`);
+      fs.writeFileSync(preload, `const fs=require("node:fs"); let n=0; module.exports={createLarkChannel(){n++;fs.appendFileSync(process.env.CREATE_MARKER,"1");return {on(){},dispatcher:{register(){}},connect(){return n===1?Promise.reject(new Error("temporary network")):Promise.resolve();},disconnect(){${disconnectMode === "pending" ? "return new Promise(()=>{});" : "return Promise.reject(new Error('disconnect failed'));"}},rawClient:null,botIdentity:{openId:"ou_bot",name:"bot"}}}};`);
       const agents = [{ name: APP, agentId: APP, feishuAppId: APP, feishuProfile: APP, runtime: "codex", model: "gpt", workspaceDir, stateDir, larkConfigDir: path.join(root, "lark-cli-config"), feishuAppSecret: "secret", feishuDomain: "https://open.feishu.cn" }];
       const result = spawnSync(process.execPath, ["--eval", `require(${JSON.stringify(path.join(ROOT, "test/support/host-shell-test-harness.cjs"))})`], {
-        cwd: ROOT, encoding: "utf8", timeout: 8_000,
-        env: { ...process.env, HOME: path.join(temp, "home"), LARKIN_HOME: root, LARKIN_CONFIG_DIR: root, LARKIN_SERVER_ID: "server-strict", LARKIN_AGENTS_CONFIG: JSON.stringify(agents), CREATE_MARKER: marker, LARKIN_TEST_CHANNEL_PACKAGE_MODULE: preload },
+        cwd: ROOT, encoding: "utf8", timeout: 4_500,
+        env: { ...process.env, HOME: path.join(temp, "home"), LARKIN_HOME: root, LARKIN_CONFIG_DIR: root, LARKIN_SERVER_ID: "server-strict", LARKIN_AGENTS_CONFIG: JSON.stringify(agents), CREATE_MARKER: marker, LARKIN_TEST_EVENT_SOURCE_START_DELAY_MS: "50", LARKIN_TEST_CHANNEL_DISCONNECT_TIMEOUT_MS: "100", LARKIN_TEST_CHANNEL_PACKAGE_MODULE: preload },
       });
-      assert.equal(result.status, 1, result.stderr || result.stdout);
-      assert.equal(fs.readFileSync(marker, "utf8"), "1");
+      assert.equal(result.error?.code, "ETIMEDOUT", result.stderr || result.stdout);
+      assert.equal(fs.readFileSync(marker, "utf8"), "11");
     } finally { fs.rmSync(temp, { recursive: true, force: true }); }
   });
 }

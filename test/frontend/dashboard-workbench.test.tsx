@@ -953,17 +953,27 @@ describe("Agent-centric dashboard workbench", () => {
       if (url.pathname === "/api/agent-capabilities") return ok({ runtime: "codex", items: [], unsupported: [] });
       if (url.pathname === "/api/agent-standing-prompt") {
         expect(url.searchParams.get("agent")).toBe("cli_AgentB2");
-        return ok({ runtime: "codex", replyMode: "card", version: "larkin-standing-v36-card", content: "# Larkin standing instructions\n\nYou are Builder." });
+        return ok({
+          runtime: "codex", replyMode: "card", version: "larkin-standing-v36-card",
+          content: "# Larkin standing instructions\n\nYou are Builder.\n\n# Card reply mode\n\nCard replies: stream.\n",
+          blocks: { common: "# Larkin standing instructions\n\nYou are Builder.", card: "# Card reply mode\n\nCard replies: stream.", cli: "# Command-reply mode\n\nSend replies yourself." },
+          versions: { cli: "larkin-standing-v36", card: "larkin-standing-v36-card" },
+        });
       }
       throw new Error(`unexpected request ${url}`);
     }));
     render(<App />);
     await screen.findByRole("heading", { level: 1, name: "Builder" });
     await userEvent.click(await screen.findByRole("button", { name: "内置指令" }));
-    const content = await screen.findByRole("region", { name: "内置指令内容" });
-    expect(content).toHaveTextContent("You are Builder.");
-    expect(screen.getByText("larkin-standing-v36-card")).toBeVisible();
-    expect(screen.getByText("卡片回复")).toBeVisible();
+    // 通用块和当前模式（卡片）的专用块展开；没在用的命令回复模式专用块折叠，点开才看得到。
+    expect(await screen.findByRole("region", { name: "通用指令" })).toHaveTextContent("You are Builder.");
+    expect(screen.getByRole("region", { name: "卡片模式专用指令" })).toHaveTextContent("Card replies: stream.");
+    expect(screen.getByText("当前：卡片模式")).toBeVisible();
+    const otherMode = screen.getByRole("region", { name: "命令回复模式专用指令", hidden: true });
+    expect(otherMode).not.toBeVisible();
+    await userEvent.click(screen.getByText("命令回复模式专用"));
+    expect(otherMode).toBeVisible();
+    expect(otherMode).toHaveTextContent("Send replies yourself.");
     expect(screen.queryByRole("button", { name: "编辑" })).not.toBeInTheDocument();
   });
 

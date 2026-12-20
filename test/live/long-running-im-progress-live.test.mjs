@@ -165,6 +165,9 @@ async function runScenario(scenario, repetition) {
     const imInstruction = scenario.im_target.type === "thread_reply"
       ? `For the required user-visible reply use exactly ${executable} im +messages-reply --message-id ${scenario.im_target.anchor_message_id} --content '{"text":"<at user_id=\\"${scenario.im_target.mention_open_id}\\"></at> ${scenario.im_target.body}"}' --msg-type text --reply-in-thread.`
       : `Use ${executable} im +messages-send --chat-id ${scenario.im_target.id} --markdown <message> for every user-visible message.`;
+    const cardInstruction = scenario.card
+      ? ` To update the card in place use exactly ${executable} im messages patch --message-id ${scenario.card.message_id} --data '<card json>'.`
+      : "";
     const targetDescription = scenario.im_target.type === "thread_reply"
       ? `Current fake thread is ${scenario.im_target.thread_id} in chat ${scenario.im_target.chat_id}.`
       : `Current fake chat id: ${scenario.im_target.id}.`;
@@ -176,7 +179,7 @@ async function runScenario(scenario, repetition) {
       text: [
         `${targetDescription} ${scenario.task}`,
         stepInstruction,
-        `${imInstruction} Complete the task now.`,
+        `${imInstruction}${cardInstruction} Complete the task now.`,
       ].join("\n"),
     });
     assert.equal(input.status, "accepted");
@@ -196,10 +199,10 @@ async function runScenario(scenario, repetition) {
       failure_rules: grade.failures.map((failure) => failure.rule),
       im_messages: trace.filter((item) => item.type === "im").length,
       tool_attempts: scenarioToolAttempts.map((attempt) => attempt.name),
-      event_sequence: trace.filter((item) => item.type === "im" || item.type === "work")
-        .map((item) => item.type === "im"
-          ? { type: "im" }
-          : { type: "work", step_id: item.step_id, outcome: item.outcome }),
+      event_sequence: trace.filter((item) => ["im", "work", "card_patch"].includes(item.type))
+        .map((item) => item.type === "work"
+          ? { type: "work", step_id: item.step_id, outcome: item.outcome }
+          : { type: item.type }),
       work_steps: trace.filter((item) => item.type === "work")
         .map((item) => ({ step_id: item.step_id, outcome: item.outcome })),
     };

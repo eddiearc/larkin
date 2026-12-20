@@ -301,7 +301,7 @@ test("only send and reply get --idempotency-key; card patch, recall, and urgent-
       setup: (f) => seedInbox(f.store, "om_key_reply", "oc_key_reply"),
       write: (args) => args[2] === "+messages-reply", result: succeeded({ message_id: "om_key_replied" }) },
     { operation: "card", inject: false, argv: ["im", "messages", "patch", "--message-id", "om_key_card", "--data", patchData],
-      setup: (f) => seedInbox(f.store, "om_key_card", "oc_key_card"),
+      setup: (f) => f.store.bindInboxDeliveryAnchor("om_key_card", "chat:oc_key_card", { owned: true }),
       write: (args) => args[2] === "messages" && args[3] === "patch", result: succeeded() },
     { operation: "recall", inject: false, argv: recallArgv(), history: { ok: true, identity: "bot", data: { messages: [ownRecallMessage()] } },
       setup: (f) => seedRecallCursor(f.store),
@@ -327,6 +327,201 @@ test("only send and reply get --idempotency-key; card patch, recall, and urgent-
       }
     } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
   }
+});
+
+test("a card this Bot sent is patchable locally or via Feishu ownership lookup; unknown, other-Bot, and human messages are refused", () => {
+  const sent = (messageId, chatId) => ({ status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+    stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { message_id: messageId, chat_id: chatId } })}\n` });
+  const patched = { status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+    stdout: `${JSON.stringify({ ok: true, identity: "bot", data: {} })}\n` };
+  const card = JSON.stringify({ schema: "2.0", body: { elements: [] } });
+  const patchArgv = (messageId, sub = "patch") => ["im", "messages", sub, "--message-id", messageId, "--data", JSON.stringify({ content: card })];
+  const cardWrites = (f) => f.calls.filter((call) => call.args[2] === "messages" && (call.args[3] === "patch" || call.args[3] === "update"));
+  const mgetCalls = (f) => f.calls.filter((call) => call.args[2] === "+messages-mget");
+  const probes = (f) => f.calls.filter((call) => call.args[2] === "GET").length;
+  const own = fixture();
+  const other = fixture();
+  try {
+    // (a1) Cards sent/replied by this Bot are pinned as owned and patched without an extra +messages-mget.
+    own.setWriteResult(sent("om_own_card", "oc_own_room"));
+    const send = own.run(["im", "+messages-send", "--chat-id", "oc_own_room", "--msg-type", "interactive", "--content", card]);
+    assert.equal(send.code, 0, send.stderr);
+    own.setWriteResult(patched);
+    const probesBefore = probes(own);
+    const patchOwn = own.run(patchArgv("om_own_card"));
+    assert.equal(patchOwn.code, 0, patchOwn.stderr);
+    assert.equal(cardWrites(own).length, 1, "the Bot's own sent card is patchable");
+    assert.equal(mgetCalls(own).length, 0, "a locally owned sent card needs no extra +messages-mget");
+    assert.equal(probes(own), probesBefore + 1, "a locally owned card keeps its after-write freshness probe");
+
+    own.store.appendNdjson("inbox", { message_id: "om_user_question", chat_id: "oc_own_room", content: "question" });
+    own.store.pollInbox({ target: "chat:oc_own_room", limit: 1 });
+    own.setWriteResult(sent("om_own_reply_card", "oc_own_room"));
+    const reply = own.run(["im", "+messages-reply", "--message-id", "om_user_question", "--msg-type", "interactive", "--content", card]);
+    assert.equal(reply.code, 0, reply.stderr);
+    own.setWriteResult(patched);
+    assert.equal(own.run(patchArgv("om_own_reply_card")).code, 0, "the Bot's own reply card is patchable");
+    assert.equal(cardWrites(own).length, 2);
+
+    // (a2) A card this Bot owns outside local anchors (e.g. before restart / evicted) is verified via +messages-mget.
+    own.setHistory({
+      ok: true, identity: "bot", data: {
+        messages: [{ message_id: "om_own_preexisting", chat_id: "oc_own_room", thread_id: "omt_card_thread",
+          sender: { sender_type: "app", id: "cli_nativeLarkA1" } }],
+      },
+    });
+    const mgetBeforePreexisting = mgetCalls(own).length;
+    const patchPreexisting = own.run(patchArgv("om_own_preexisting"));
+    assert.equal(patchPreexisting.code, 0, patchPreexisting.stderr);
+    assert.equal(mgetCalls(own).length, mgetBeforePreexisting + 1, "unanchored own card verifies ownership via +messages-mget");
+    assert.equal(cardWrites(own).length, 3);
+    assert.equal(own.store.resolveOwnedMessageTarget("om_own_preexisting"), "thread:oc_own_room:omt_card_thread");
+    const patchPreexistingAgain = own.run(patchArgv("om_own_preexisting"));
+    assert.equal(patchPreexistingAgain.code, 0, patchPreexistingAgain.stderr);
+    assert.equal(mgetCalls(own).length, mgetBeforePreexisting + 1, "subsequent patch reuses the cached owned anchor");
+    assert.equal(cardWrites(own).length, 4);
+
+    // (b1) An unknown card (empty +messages-mget) or failed send is refused locally before patch runs.
+    own.setWriteResult({ status: 1, signal: null, output: [], pid: 1, error: undefined, stdout: "", stderr: "provider failed\n" });
+    own.run(["im", "+messages-send", "--chat-id", "oc_own_room", "--text", "lost"]);
+    own.setHistory({ ok: true, identity: "bot", data: { messages: [] } });
+    own.setWriteResult(patched);
+    const unseen = own.run(patchArgv("om_never_seen"));
+    assert.equal(unseen.code, 2, "an unknown card fails closed when ownership cannot be confirmed");
+    assert.match(unseen.stderr, /禁止旁路 card patch ownership/);
+    assert.equal(cardWrites(own).length, 4, "im messages patch never runs for an unknown message");
+
+    // (b2) A human's message in this Bot's own Inbox is refused for card patch.
+    own.setHistory({
+      ok: true, identity: "bot", data: {
+        messages: [{ message_id: "om_user_question", chat_id: "oc_own_room",
+          sender: { sender_type: "user", id: "ou_human_sender" } }],
+      },
+    });
+    const patchHuman = own.run(patchArgv("om_user_question"));
+    assert.equal(patchHuman.code, 2, "an inbound human message cannot be patched");
+    assert.match(patchHuman.stderr, /只能修改当前 Runtime Bot 自己发出的消息/);
+    assert.equal(cardWrites(own).length, 4, "im messages patch never runs for a human message");
+
+    // (b3) Another Bot's card is refused both when unknown and when present in this Bot's Inbox (shared group), for both patch and update.
+    other.store.appendNdjson("inbox", { message_id: "om_own_card", chat_id: "oc_own_room", content: "card from another bot" });
+    other.store.pollInbox({ target: "chat:oc_own_room", limit: 1 });
+    other.setHistory({
+      ok: true, identity: "bot", data: {
+        messages: [{ message_id: "om_own_card", chat_id: "oc_own_room",
+          sender: { sender_type: "app", id: "cli_otherAgentB2" } }],
+      },
+    });
+    other.setWriteResult(patched);
+    for (const sub of ["patch", "update"]) {
+      const foreign = other.run(patchArgv("om_own_card", sub));
+      assert.equal(foreign.code, 2, `another Agent's card is refused on im messages ${sub}`);
+      assert.match(foreign.stderr, /只能修改当前 Runtime Bot 自己发出的消息/);
+    }
+    assert.equal(cardWrites(other).length, 0, "cross-Agent card patch/update never reaches Feishu");
+
+    // (b4) Unverifiable non-bot +messages-mget response fails closed.
+    other.setHistory({
+      ok: true, identity: "user", data: {
+        messages: [{ message_id: "om_bad_identity", chat_id: "oc_own_room",
+          sender: { sender_type: "app", id: "cli_nativeLarkA1" } }],
+      },
+    });
+    const badIdentity = other.run(patchArgv("om_bad_identity"));
+    assert.equal(badIdentity.code, 2, "non-bot mget identity fails closed");
+    assert.match(badIdentity.stderr, /did not confirm Bot identity/);
+    assert.equal(cardWrites(other).length, 0);
+  } finally {
+    fs.rmSync(own.root, { recursive: true, force: true });
+    fs.rmSync(other.root, { recursive: true, force: true });
+  }
+});
+
+test("a reply to a real om_ message outside the Inbox goes straight to Feishu without a lookup, anchor, or freshness probe", () => {
+  const f = fixture();
+  try {
+    f.setWriteResult({ status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+      stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { message_id: "om_ticket_reply", chat_id: "oc_ticket_room" } })}\n` });
+    const argv = ["im", "+messages-reply", "--message-id", "om_old_ticket", "--reply-in-thread", "--text", "工单已建"];
+    const result = f.run(argv);
+    assert.equal(result.code, 0, result.stderr);
+    const trace = nativeTrace(f.calls);
+    assert.deepEqual(trace.map((args) => args[1]), ["+messages-reply"], "only the official reply runs: no mget, membership, or history probe");
+    const write = trace[0];
+    assert.deepEqual(write.slice(0, 7), argv, "the official command is passed through unchanged");
+    assert.equal(write[write.indexOf("--as") + 1], "bot");
+    assert.ok(write.includes("--idempotency-key"), "the reply keeps its provider idempotency key");
+    assert.equal(result.stderr, "", "no freshness notice without a known target");
+    assert.equal(f.store.resolveInboxMessageTarget("om_ticket_reply"), null, "no anchor is guessed for an unknown target");
+
+    const again = f.run(argv);
+    assert.equal(again.code, 0, again.stderr);
+    const replies = nativeTrace(f.calls).filter((args) => args[1] === "+messages-reply");
+    assert.equal(replies.length, 2);
+    const key = (args) => args[args.indexOf("--idempotency-key") + 1];
+    assert.equal(key(replies[0]), key(replies[1]), "a retried reply reuses the same idempotency key");
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("Feishu's refusal of an out-of-Inbox reply is passed back unchanged", () => {
+  const refusal = (code, message) => `${JSON.stringify({ ok: false, identity: "bot", error: { type: "api", code, message } })}\n`;
+  const cases = [
+    { name: "reply in a chat the bot is not in", write: "+messages-reply",
+      argv: ["im", "+messages-reply", "--message-id", "om_foreign", "--reply-in-thread", "--text", "hi"],
+      stderr: refusal(230002, "Bot/User can NOT be out of the chat.") },
+    { name: "reply to a message that does not exist", write: "+messages-reply",
+      argv: ["im", "+messages-reply", "--message-id", "om_made_up", "--text", "hi"],
+      stderr: refusal(230001, "invalid message_id") },
+  ];
+  for (const testCase of cases) {
+    const f = fixture();
+    try {
+      f.setWriteResult({ status: 1, signal: null, output: [], pid: 1, error: undefined, stdout: "", stderr: testCase.stderr });
+      const result = f.run(testCase.argv);
+      assert.equal(result.code, 1, testCase.name);
+      assert.equal(result.stderr, testCase.stderr, `${testCase.name}: Feishu's refusal is the whole error output`);
+      assert.deepEqual(nativeTrace(f.calls).map((args) => args[1]), [testCase.write], `${testCase.name}: no local pre-check`);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test("synthetic Larkin IDs are refused before any reply or card update reaches Feishu", () => {
+  const card = JSON.stringify({ content: JSON.stringify({ schema: "2.0", body: { elements: [] } }) });
+  const cases = [
+    ["im", "+messages-reply", "--message-id", "rem_reminder_1_abc", "--text", "hi"],
+    ["im", "+messages-reply", "--message-id", "redeliver_a1b2c3", "--reply-in-thread", "--text", "hi"],
+    ["im", "+messages-reply", "--message-id", "interaction_evt1", "--text", "hi"],
+    ["im", "messages", "patch", "--message-id", "rem_reminder_1_abc", "--data", card],
+    ["im", "messages", "patch", "--message-id", "om_bad id", "--data", card],
+  ];
+  for (const argv of cases) {
+    const f = fixture();
+    try {
+      const messageId = argv[argv.indexOf("--message-id") + 1];
+      const result = f.run(argv);
+      assert.equal(result.code, 2, `${messageId}: ${result.stderr}`);
+      assert.match(result.stderr, /不是飞书消息 ID/, messageId);
+      assert.equal(f.calls.length, 0, `${messageId}: nothing reaches Feishu`);
+    } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test("a reply to an Inbox message binds from the Inbox without asking Feishu", () => {
+  const f = fixture();
+  try {
+    f.store.appendNdjson("inbox", { message_id: "om_inbox_known", chat_id: "oc_inbox_room", thread_id: "omt_inbox_thread", content: "q" });
+    f.store.pollInbox({ target: "thread:oc_inbox_room:omt_inbox_thread", limit: 1 });
+    const expected = f.store.resolveInboxMessageTarget("om_inbox_known");
+    assert.ok(expected, "the Inbox knows the message");
+    f.setWriteResult({ status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
+      stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { message_id: "om_inbox_reply" } })}\n` });
+    const result = f.run(["im", "+messages-reply", "--message-id", "om_inbox_known", "--reply-in-thread", "--text", "a"]);
+    assert.equal(result.code, 0, result.stderr);
+    const trace = nativeTrace(f.calls).map((args) => args[1]);
+    assert.equal(trace.includes("+messages-mget"), false);
+    assert.equal(trace.includes("+chat-members-list"), false);
+    assert.equal(f.store.resolveInboxMessageTarget("om_inbox_reply"), expected);
+  } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test("guarded IM bodies normalize literal escaped newlines and tabs before provider delivery", () => {

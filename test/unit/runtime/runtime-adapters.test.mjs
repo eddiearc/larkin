@@ -185,7 +185,7 @@ test("context prompt references only the supplied previous session archive", () 
 
 test("default context prompt consumes the Agent CLI manifest", () => {
   const prompt = new ContextPromptBuilder().build({ agentId: "cli_test", runtime: "pi" });
-  assert.equal(prompt.version, "larkin-standing-v35");
+  assert.equal(prompt.version, "larkin-standing-v36");
   assert.doesNotMatch(prompt.content, /## Previous session archive/);
   assert.match(prompt.content, /never emit feishu\.cn for a Lark tenant/);
   assert.match(prompt.content, /larkin reminder schedule/);
@@ -200,6 +200,7 @@ test("default context prompt consumes the Agent CLI manifest", () => {
   assert.match(prompt.content, /comment_subscription_mode\/status\/source\/dimension.*mentioned_bot.*IM require\/free settings do not apply/);
   assert.doesNotMatch(prompt.content, /document_comment is a verified explicit @/);
   assert.match(prompt.content, /not an IM target/);
+  assert.match(prompt.content, /kind=interaction is a Feishu card interaction \(card\.action\.trigger\).*`lark-cli event consume card\.action\.trigger`.*`im messages patch --message-id <event\.message_id>`.*`larkin interaction callback-status` reports verified-effective/);
   assert.match(prompt.content, /Only a successful interaction resolve/);
   assert.match(prompt.content, /Use only the Larkin-owned `larkin` command/);
   assert.match(prompt.content, /never invoke bare `lark-cli`/);

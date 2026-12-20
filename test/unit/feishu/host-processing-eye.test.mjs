@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import {
   ProcessingEyeOrchestrator,
+  PROCESSING_REACTIONS,
   shouldShowProcessingEye,
 } from "../../../dist/feishu/host-processing-eye.mjs";
 
@@ -341,4 +342,44 @@ test("larkApi sends query parameters via --params and strips inline query string
     "--params", JSON.stringify({ user_id_type: "open_id", department_id_type: "open_department_id" }),
   ]);
   assert.equal(calls.every(({ args }) => !args[2].includes("?")), true, "lark-cli 1.0.100 rejects query strings in api <path>");
+});
+
+test("a message pressed again while its reaction is in flight or shown gets no second reaction", () => {
+  const { eye, calls, deletes, postCallbacks, timers, writes } = createHarness({ deferPosts: true });
+  const posts = () => calls.filter(({ args }) => args.includes("POST"));
+  eye.add(agent, "om_card");
+  eye.add(agent, "om_card");
+  assert.equal(posts().length, 1, "no second POST while the first is in flight");
+  postCallbacks.shift()();
+  assert.deepEqual(writes.at(-1), [{ msgId: "om_card", reactionId: "react_1" }]);
+  eye.observeActivity(agent, "working");
+  eye.observeActivity(agent, "idle");
+  const grace = timers.active(1_000)[0];
+  eye.add(agent, "om_card");
+  assert.equal(posts().length, 1, "no second POST while the reaction is shown");
+  assert.equal(grace.cancelled, true, "the repeat press keeps the reaction for the turn that handles it");
+  eye.observeActivity(agent, "idle");
+  timers.run(timers.active(1_000)[0]);
+  assert.equal(deletes().length, 1);
+
+  eye.add(agent, "om_card");
+  assert.equal(posts().length, 2, "after the reaction is removed, a new press shows it again");
+});
+
+test("each add picks its reaction at random from the processing set", () => {
+  assert.deepEqual([...PROCESSING_REACTIONS], ["OnIt", "Get", "OneSecond", "Typing", "MUSCLE", "FISTBUMP", "SALUTE", "GoGoGo"]);
+  const picked = [];
+  for (const value of [0, 0.5, 0.999999]) {
+    const eye = new ProcessingEyeOrchestrator({
+      random: () => value,
+      cliForAgent: () => ({ command: "/test/official-lark-cli", argsPrefix: [], env: {} }),
+      execFile(_command, args, _options, callback) {
+        if (args.includes("POST")) picked.push(JSON.parse(args[args.indexOf("--data") + 1]).reaction_type.emoji_type);
+        callback(null, JSON.stringify({ data: { reaction_id: "react_1" } }), "");
+        return {};
+      },
+    });
+    eye.add(agent, "om_random");
+  }
+  assert.deepEqual(picked, ["OnIt", "MUSCLE", "GoGoGo"]);
 });

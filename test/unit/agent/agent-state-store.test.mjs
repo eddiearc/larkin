@@ -602,6 +602,27 @@ test("delivery anchors stay bounded and keep the anchors a reminder context stil
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test("clearing a reminder keeps the target of the message it was anchored to", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-state-reminder-message-anchor-"));
+  try {
+    const { createAgentStateStore } = await import(moduleUrl);
+    const store = createAgentStateStore(root, "cli_reminderMessageA1");
+    for (const [anchor, clear] of [
+      ["om_sent_audited", () => store.clearCurrentReminder("reminder-om_sent_audited")],
+      ["om_sent_turn_end", () => store.clearCurrentReminders()],
+    ]) {
+      store.bindInboxDeliveryAnchor(anchor, "chat:oc_sent_room");
+      store.appendNdjson("inbox", { kind: "reminder", message_id: `rem_${anchor}`, target: "runtime:reminder",
+        reminderId: `reminder-${anchor}`, deliveryTarget: "chat:oc_sent_room", deliveryAnchor: anchor, content: "fire" });
+      store.pollInbox({ target: "runtime:reminder", limit: 1 });
+      assert.equal(store.resolveCurrentReminders().length, 1);
+      clear();
+      assert.deepEqual(store.resolveCurrentReminders(), []);
+      assert.equal(store.resolveInboxMessageTarget(anchor), "chat:oc_sent_room", anchor);
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("recurring reminder contexts are keyed by occurrence and clear one occurrence at a time", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-state-recurring-reminder-context-"));
   try {

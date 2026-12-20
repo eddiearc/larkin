@@ -345,7 +345,7 @@ test("a card update on a message Larkin does not know goes straight to Feishu as
   }
 });
 
-test("a card this Agent sent keeps its freshness probe when updated", () => {
+test("a card this Agent sent keeps its freshness probe when updated, also after a reminder anchored to it is delivered", () => {
   const f = fixture();
   try {
     const card = JSON.stringify({ schema: "2.0", body: { elements: [] } });
@@ -353,13 +353,26 @@ test("a card this Agent sent keeps its freshness probe when updated", () => {
       stdout: `${JSON.stringify({ ok: true, identity: "bot", data })}\n` });
     f.setWriteResult(succeeded({ message_id: "om_own_card", chat_id: "oc_own_room" }));
     assert.equal(f.run(["im", "+messages-send", "--chat-id", "oc_own_room", "--msg-type", "interactive", "--content", card]).code, 0);
-    f.calls.length = 0;
     f.setWriteResult(succeeded({}));
-    const patch = f.run(["im", "messages", "patch", "--message-id", "om_own_card", "--data", JSON.stringify({ content: card })]);
-    assert.equal(patch.code, 0, patch.stderr);
-    assert.deepEqual(nativeTrace(f.calls).map((args) => args.slice(0, 3)), [
-      ["im", "messages", "patch"], ["api", "GET", "/open-apis/im/v1/messages"],
-    ]);
+    const patchAndProbe = (label) => {
+      f.calls.length = 0;
+      const patch = f.run(["im", "messages", "patch", "--message-id", "om_own_card", "--data", JSON.stringify({ content: card })]);
+      assert.equal(patch.code, 0, `${label}: ${patch.stderr}`);
+      assert.deepEqual(nativeTrace(f.calls).map((args) => args.slice(0, 3)), [
+        ["im", "messages", "patch"], ["api", "GET", "/open-apis/im/v1/messages"],
+      ], label);
+    };
+    patchAndProbe("after sending");
+
+    f.store.appendNdjson("inbox", { kind: "reminder", message_id: "rem_own_card", target: "runtime:reminder",
+      reminderId: "reminder-own-card", deliveryTarget: "chat:oc_own_room", deliveryAnchor: "om_own_card", content: "fire" });
+    f.store.pollInbox({ target: "runtime:reminder", limit: 1 });
+    f.store.writeJson("reminders", { reminders: [{ reminderId: "reminder-own-card", status: "scheduled", fireAt: "2026-07-16T02:00:00.000Z",
+      events: [{ eventType: "delivery_pending", metadata: { occurrenceId: "rem_own_card" } }] }] });
+    patchAndProbe("delivering the reminder");
+    assert.equal(f.store.readJson("reminders", {}).reminders[0].events.at(-1).eventType, "delivery_succeeded");
+    assert.deepEqual(f.store.resolveCurrentReminders(), []);
+    patchAndProbe("after the reminder is cleared");
   } finally { fs.rmSync(f.root, { recursive: true, force: true }); }
 });
 

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "bun:test";
 import { createHostShell } from "../../../dist/feishu/host-shell.mjs";
+import { PROCESSING_REACTIONS } from "../../../dist/feishu/host-processing-eye.mjs";
 
 const testManagedCli = () => ({ command: { command: "/test/official-lark-cli", argsPrefix: [], version: "1.0.80" }, env: {} });
 
@@ -90,7 +91,8 @@ test("Host posts OnIt only for DM and group @, including inside topics the bot s
     await ingest(host, agentId, { suffix: "dm", chatType: "p2p", mentionedBot: false });
     assert.equal(reactionPosts(apiCalls).length, 1, "private chat must POST OnIt");
     assert.ok(reactionPosts(apiCalls)[0].some((arg) => String(arg).includes("/open-apis/im/v1/messages/om_dm/reactions")));
-    assert.ok(reactionPosts(apiCalls)[0].some((arg) => String(arg).includes("OnIt")));
+    const posted = reactionPosts(apiCalls)[0];
+    assert.ok(PROCESSING_REACTIONS.includes(JSON.parse(posted[posted.indexOf("--data") + 1]).reaction_type.emoji_type));
 
     await ingest(host, agentId, { suffix: "group_mention", chatType: "group", mentionedBot: true });
     assert.equal(reactionPosts(apiCalls).length, 2, "group @ must POST OnIt");

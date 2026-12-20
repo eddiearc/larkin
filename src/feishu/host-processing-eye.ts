@@ -8,7 +8,10 @@ interface EyeState {
   sawActive: boolean;
   fallbackTimer: NodeJS.Timeout | null;
   completionTimer: NodeJS.Timeout | null;
+  /** Advances on every add/clear to invalidate stale idle-grace and fallback timers. */
   gen: number;
+  /** Advances only on clear() so concurrent messages in the same turn stay valid until cleared. */
+  clearGen: number;
 }
 interface ApiResult { ok?: boolean; data?: { reaction_id?: string }; error?: unknown; [key: string]: unknown }
 export type LarkApiParams = Record<string, string | number | boolean | null | undefined>;
@@ -34,6 +37,13 @@ export function shouldShowProcessingEye(input: ProcessingEyeEligibility): boolea
   return isPrivateChat(input) || input.mentionedBot === true;
 }
 
+/**
+ * Feishu emoji_types that all read as 「收到、在办」. Each add picks one at random so the
+ * reaction does not look like a fixed stamp; every one was checked against the real reactions
+ * API (2026-12-07). Messages and card interactions share this set.
+ */
+export const PROCESSING_REACTIONS = Object.freeze(["OnIt", "Get", "OneSecond", "Typing", "MUSCLE", "FISTBUMP", "SALUTE", "GoGoGo"]);
+
 export interface ProcessingEyeOptions {
   execFile?: ExecFile;
   log?: (...parts: unknown[]) => void;
@@ -44,6 +54,8 @@ export interface ProcessingEyeOptions {
   clearTimer?: typeof clearTimeout;
   envForAgent?: (agent: EyeAgent) => NodeJS.ProcessEnv;
   cliForAgent?: (agent: EyeAgent) => { command: string; argsPrefix: string[]; env: NodeJS.ProcessEnv };
+  /** [0, 1) source for picking the reaction; tests pin it. */
+  random?: () => number;
 }
 
 function errorMessage(error: unknown): string {
@@ -52,6 +64,8 @@ function errorMessage(error: unknown): string {
 
 export class ProcessingEyeOrchestrator {
   private readonly pending = new Map<string, Reaction[]>();
+  /** Reactions being added, per Agent: message id → the clearGen epoch that requested it. */
+  private readonly inflight = new Map<string, Map<string, number>>();
   private readonly state = new Map<string, EyeState>();
   private readonly execFile: ExecFile;
   private readonly log: (...parts: unknown[]) => void;
@@ -127,7 +141,7 @@ export class ProcessingEyeOrchestrator {
   private getState(agent: EyeAgent): EyeState {
     const existing = this.state.get(agent.agentId);
     if (existing) return existing;
-    const created = { sawActive: false, fallbackTimer: null, completionTimer: null, gen: 0 };
+    const created = { sawActive: false, fallbackTimer: null, completionTimer: null, gen: 0, clearGen: 0 };
     this.state.set(agent.agentId, created);
     return created;
   }
@@ -151,8 +165,14 @@ export class ProcessingEyeOrchestrator {
       this.log(`👀 跳过 agent=${agent.name} msg=${msgId || "?"} profile=${agent.feishuProfile || "缺"}（不满足点表情条件）`);
       return;
     }
-    this.log(`👀 点上尝试 agent=${agent.name} msg=${msgId}`);
     const state = this.getState(agent);
+    const inflight = this.inflight.get(agent.agentId) ?? new Map<string, number>();
+    this.inflight.set(agent.agentId, inflight);
+    const clearEpoch = state.clearGen;
+    // A message that already carries this turn's reaction (a card pressed again) gets no
+    // second one; the existing reaction just stays until the turn that handles it ends.
+    const duplicate = (this.pending.get(agent.agentId) || []).some((item) => item.msgId === msgId)
+      || inflight.get(msgId) === clearEpoch;
     state.gen += 1;
     // A successful delivery may emit turn-start before the Feishu POST is
     // attempted, and a new inbound message may arrive during idle grace. The
@@ -169,32 +189,49 @@ export class ProcessingEyeOrchestrator {
       this.clear(agent, "15分钟兜底");
     }, 15 * 60 * 1000);
     state.fallbackTimer = fallbackTimer;
-    this.larkApi(agent, "POST", `/open-apis/im/v1/messages/${msgId}/reactions`, { reaction_type: { emoji_type: "OnIt" } }, (error, result) => {
-      const reactionId = result?.data?.reaction_id;
-      if (!reactionId) {
-        this.log(`👀 点上失败 msg=${msgId}: ${result ? JSON.stringify(result.error || result).slice(0, 120) : errorMessage(error)}`);
-        return;
-      }
-      if ((this.state.get(agent.agentId)?.gen ?? 0) !== generation) {
-        this.log(`👀 迟到回执自删 agent=${agent.name} msg=${msgId}（点上生效前执行已结束）`);
-        this.larkApi(agent, "DELETE", `/open-apis/im/v1/messages/${msgId}/reactions/${reactionId}`, null, () => {});
-        return;
-      }
-      const list = this.pending.get(agent.agentId) || [];
-      list.push({ msgId, reactionId });
-      this.pending.set(agent.agentId, list);
-      this.save(agent);
-    });
+    if (duplicate) {
+      this.log(`👀 已在 agent=${agent.name} msg=${msgId}（不重复点）`);
+      return;
+    }
+    this.log(`👀 点上尝试 agent=${agent.name} msg=${msgId}`);
+    const random = this.options.random ?? Math.random;
+    const index = Math.max(0, Math.min(PROCESSING_REACTIONS.length - 1, Math.floor(random() * PROCESSING_REACTIONS.length)));
+    const emojiType = PROCESSING_REACTIONS[index] ?? PROCESSING_REACTIONS[0];
+    inflight.set(msgId, clearEpoch);
+    try {
+      this.larkApi(agent, "POST", `/open-apis/im/v1/messages/${msgId}/reactions`, { reaction_type: { emoji_type: emojiType } }, (error, result) => {
+        if (inflight.get(msgId) === clearEpoch) inflight.delete(msgId);
+        const reactionId = result?.data?.reaction_id;
+        if (!reactionId) {
+          this.log(`👀 点上失败 msg=${msgId}: ${result ? JSON.stringify(result.error || result).slice(0, 120) : errorMessage(error)}`);
+          return;
+        }
+        if ((this.state.get(agent.agentId)?.clearGen ?? 0) !== clearEpoch) {
+          this.log(`👀 迟到回执自删 agent=${agent.name} msg=${msgId}（点上生效前执行已结束）`);
+          this.larkApi(agent, "DELETE", `/open-apis/im/v1/messages/${msgId}/reactions/${reactionId}`, null, () => {});
+          return;
+        }
+        const list = this.pending.get(agent.agentId) || [];
+        list.push({ msgId, reactionId });
+        this.pending.set(agent.agentId, list);
+        this.save(agent);
+      });
+    } catch (error) {
+      if (inflight.get(msgId) === clearEpoch) inflight.delete(msgId);
+      throw error;
+    }
   }
 
   clear(agent: EyeAgent, reason?: string): void {
     const state = this.state.get(agent.agentId);
     if (state) {
       state.gen += 1;
+      state.clearGen += 1;
       state.sawActive = false;
       if (state.fallbackTimer) { this.clearTimer(state.fallbackTimer); state.fallbackTimer = null; }
       this.cancelCompletion(state);
     }
+    this.inflight.get(agent.agentId)?.clear();
     const list = this.pending.get(agent.agentId) || [];
     if (!list.length) {
       this.log(`👀 清除(无待摘) agent=${agent.name} 原因=${reason || "?"}`);

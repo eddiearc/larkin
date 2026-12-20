@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "bun:test";
 import {
   ProcessingEyeOrchestrator,
+  PROCESSING_REACTIONS,
   shouldShowProcessingEye,
 } from "../../../dist/feishu/host-processing-eye.mjs";
 
@@ -146,20 +147,51 @@ test("new add cancels old idle grace and late POST receipt self-deletes", () => 
   assert.match(deletes().at(-1).args.at(-1), /react_2$/);
 });
 
-test("new add advances generation so an older POST receipt cannot become pending", () => {
-  const { eye, deletes, postCallbacks, timers, writes } = createHarness({ deferPosts: true });
+test("concurrent adds in the same turn keep both in-flight reactions until clear (A -> B -> A)", () => {
+  const { eye, calls, deletes, postCallbacks, timers, writes } = createHarness({ deferPosts: true });
+  const posts = () => calls.filter(({ args }) => args.includes("POST"));
   eye.add(agent, "om_first");
   eye.add(agent, "om_second");
+  eye.add(agent, "om_first");
+  assert.equal(posts().length, 2, "pressing A -> B -> A while A is in flight must not send a second POST for A");
+
   postCallbacks.shift()();
-  assert.equal(deletes().length, 1);
-  assert.match(deletes()[0].args.at(-1), /react_1$/);
+  assert.equal(deletes().length, 0, "adding B must not prematurely self-delete A's in-flight reaction");
+  assert.deepEqual(writes.at(-1), [{ msgId: "om_first", reactionId: "react_1" }]);
+
   postCallbacks.shift()();
-  assert.deepEqual(writes.at(-1), [{ msgId: "om_second", reactionId: "react_2" }]);
+  assert.equal(deletes().length, 0);
+  assert.deepEqual(writes.at(-1), [
+    { msgId: "om_first", reactionId: "react_1" },
+    { msgId: "om_second", reactionId: "react_2" },
+  ]);
+
   eye.observeActivity(agent, "working");
   eye.observeActivity(agent, "idle");
   timers.run(timers.active(1_000)[0]);
   assert.equal(deletes().length, 2);
-  assert.match(deletes().at(-1).args.at(-1), /react_2$/);
+  assert.match(deletes()[0].args.at(-1), /react_1$/);
+  assert.match(deletes()[1].args.at(-1), /react_2$/);
+});
+
+test("clear advances the clear epoch so a pre-clear POST self-deletes without clobbering a post-clear add", () => {
+  const { eye, calls, deletes, postCallbacks, writes } = createHarness({ deferPosts: true });
+  const posts = () => calls.filter(({ args }) => args.includes("POST"));
+  eye.add(agent, "om_reused");
+  eye.clear(agent, "turn-ended");
+  eye.add(agent, "om_reused");
+  assert.equal(posts().length, 2, "after clear, the same message starts a fresh POST");
+
+  postCallbacks.shift()();
+  assert.equal(deletes().length, 1, "stale pre-clear POST self-deletes");
+  assert.match(deletes()[0].args.at(-1), /react_1$/);
+
+  eye.add(agent, "om_reused");
+  assert.equal(posts().length, 2, "stale callback must not erase the new in-flight entry");
+
+  postCallbacks.shift()();
+  assert.equal(deletes().length, 1);
+  assert.deepEqual(writes.at(-1), [{ msgId: "om_reused", reactionId: "react_2" }]);
 });
 
 test("idle without an add or observed active activity does not schedule completion", () => {
@@ -341,4 +373,73 @@ test("larkApi sends query parameters via --params and strips inline query string
     "--params", JSON.stringify({ user_id_type: "open_id", department_id_type: "open_department_id" }),
   ]);
   assert.equal(calls.every(({ args }) => !args[2].includes("?")), true, "lark-cli 1.0.100 rejects query strings in api <path>");
+});
+
+test("a message pressed again while its reaction is in flight or shown gets no second reaction", () => {
+  const { eye, calls, deletes, postCallbacks, timers, writes } = createHarness({ deferPosts: true });
+  const posts = () => calls.filter(({ args }) => args.includes("POST"));
+  eye.add(agent, "om_card");
+  eye.add(agent, "om_card");
+  assert.equal(posts().length, 1, "no second POST while the first is in flight");
+  postCallbacks.shift()();
+  assert.deepEqual(writes.at(-1), [{ msgId: "om_card", reactionId: "react_1" }]);
+  eye.observeActivity(agent, "working");
+  eye.observeActivity(agent, "idle");
+  const grace = timers.active(1_000)[0];
+  eye.add(agent, "om_card");
+  assert.equal(posts().length, 1, "no second POST while the reaction is shown");
+  assert.equal(grace.cancelled, true, "the repeat press keeps the reaction for the turn that handles it");
+  eye.observeActivity(agent, "idle");
+  timers.run(timers.active(1_000)[0]);
+  assert.equal(deletes().length, 1);
+
+  eye.add(agent, "om_card");
+  assert.equal(posts().length, 2, "after the reaction is removed, a new press shows it again");
+});
+
+test("each add picks its reaction at random from the processing set", () => {
+  assert.deepEqual([...PROCESSING_REACTIONS], ["OnIt", "Get", "OneSecond", "Typing", "MUSCLE", "FISTBUMP", "SALUTE", "GoGoGo"]);
+  const picked = [];
+  for (const value of [0, 0.5, 0.999999]) {
+    const eye = new ProcessingEyeOrchestrator({
+      random: () => value,
+      cliForAgent: () => ({ command: "/test/official-lark-cli", argsPrefix: [], env: {} }),
+      execFile(_command, args, _options, callback) {
+        if (args.includes("POST")) picked.push(JSON.parse(args[args.indexOf("--data") + 1]).reaction_type.emoji_type);
+        callback(null, JSON.stringify({ data: { reaction_id: "react_1" } }), "");
+        return {};
+      },
+    });
+    eye.add(agent, "om_random");
+  }
+  assert.deepEqual(picked, ["OnIt", "MUSCLE", "GoGoGo"]);
+});
+
+test("synchronous larkApi failure clears inflight so the same message can be retried", () => {
+  let cliAttempts = 0;
+  const posts = [];
+  const writes = [];
+  const timers = createTimers();
+  const eye = new ProcessingEyeOrchestrator({
+    cliForAgent() {
+      cliAttempts += 1;
+      if (cliAttempts === 1) throw new Error("cli unavailable");
+      return { command: "/test/official-lark-cli", argsPrefix: [], env: {} };
+    },
+    execFile(_command, args, _options, callback) {
+      if (args.includes("POST")) posts.push(args);
+      callback(null, JSON.stringify({ data: { reaction_id: "react_retry" } }), "");
+      return {};
+    },
+    writePending(_agent, items) { writes.push(structuredClone(items)); },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+  });
+
+  assert.throws(() => eye.add(agent, "om_retry"), /cli unavailable/);
+  assert.equal(posts.length, 0);
+
+  eye.add(agent, "om_retry");
+  assert.equal(posts.length, 1, "retry after synchronous throw must not be blocked by a leaked inflight key");
+  assert.deepEqual(writes.at(-1), [{ msgId: "om_retry", reactionId: "react_retry" }]);
 });

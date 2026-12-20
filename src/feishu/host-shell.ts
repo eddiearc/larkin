@@ -212,6 +212,90 @@ export function buildLarkChannelOptions(
   };
 }
 
+// Feishu OpenAPI permanent credential error codes:
+// - 10002: invalid app_id
+// - 10003: invalid app_secret / token auth param
+// - 10014: app secret invalid
+// - 20005: invalid app_id or app_secret
+// Transient errors (DNS, proxy 401/403/5xx, WS handshake timeout, system_busy=1,
+// exceed_conn_limit=1000040350, bot identity unavailable) must NOT be listed here.
+const PERMANENT_FEISHU_CREDENTIAL_CODES = new Set([10002, 10003, 10014, 20005]);
+const PERMANENT_CREDENTIAL_CODE_TEXT_RE = /(?:(?:\berr_?code|\bcode)\s*[:=\s]\s*|["']code["']\s*:\s*|\bfeishu\s+)["']?(?:10002|10003|10014|20005)\b/i;
+const PERMANENT_TENANT_TOKEN_CODE_RE = /\bfailed\s+to\s+get\s+tenant_access_token,\s*code:\s*(?:10002|10003|10014|20005)\b/i;
+const PERMANENT_WS_AUTH_FAILED_RE = /\bpullConnectConfig\s+failed:\s*code=514\b/i;
+const PERMANENT_CREDENTIAL_MESSAGE_RE = /\b(?:(?:app[_ ]?secret|app[_ ]?id)\s+(?:is\s+)?(?:invalid|incorrect|wrong|mismatch|expired|revoked)|(?:invalid|incorrect|wrong)\s+(?:app[_ ]?secret|app[_ ]?id|client[_ ]?secret)|invalid_client|client_secret_invalid|app_secret_invalid)\b/i;
+
+function numericFeishuCode(value: unknown): number | null {
+  if (typeof value === "number" && Number.isInteger(value)) return value;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) return Number(value.trim());
+  return null;
+}
+
+/**
+ * Distinguish unmistakable permanent Feishu app credential errors (invalid
+ * app_id/app_secret) from transient network, proxy, wake-up, or keepalive
+ * failures. Walks `error.cause` because `@larksuite/channel` wraps underlying
+ * SDK/HTTP errors in `LarkChannelError`.
+ */
+export function isPermanentFeishuCredentialError(error: unknown): boolean {
+  const matchesText = (text: string): boolean =>
+    PERMANENT_CREDENTIAL_CODE_TEXT_RE.test(text)
+    || PERMANENT_TENANT_TOKEN_CODE_RE.test(text)
+    || PERMANENT_WS_AUTH_FAILED_RE.test(text)
+    || PERMANENT_CREDENTIAL_MESSAGE_RE.test(text);
+  const visited = new Set<unknown>();
+  let current: unknown = error;
+  for (let depth = 0; depth < 8 && current !== null && current !== undefined && !visited.has(current); depth += 1) {
+    visited.add(current);
+    if (typeof current === "string") {
+      if (matchesText(current)) return true;
+      break;
+    }
+    if (typeof current !== "object") break;
+    const record = current as Record<string, unknown>;
+    const response = isRecord(record.response) ? record.response : null;
+    const responseData = isRecord(response?.data) ? response.data : null;
+    const data = isRecord(record.data) ? record.data : null;
+    const nestedError = isRecord(record.error) ? record.error : null;
+
+    for (const candidateCode of [responseData?.code, data?.code, nestedError?.code, record.code]) {
+      const parsed = numericFeishuCode(candidateCode);
+      if (parsed !== null && PERMANENT_FEISHU_CREDENTIAL_CODES.has(parsed)) return true;
+    }
+    for (const candidateText of [responseData?.msg, data?.msg, nestedError?.msg, record.msg, record.message]) {
+      if (typeof candidateText !== "string" || !candidateText) continue;
+      if (matchesText(candidateText)) return true;
+    }
+    current = record.cause;
+  }
+  return false;
+}
+
+export interface ChannelReconnectBackoffOptions {
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  jitterRatio?: number;
+  random?: () => number;
+}
+
+/**
+ * Compute capped exponential backoff with bounded negative jitter (default
+ * 2s -> 4s -> 8s -> 16s -> 32s -> 60s cap, jittered within [80%, 100%]).
+ */
+export function computeChannelReconnectDelayMs(
+  attempt: number,
+  options: ChannelReconnectBackoffOptions = {},
+): number {
+  const baseDelayMs = Math.max(1, options.baseDelayMs ?? 2_000);
+  const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 60_000);
+  const jitterRatio = Math.min(0.5, Math.max(0, options.jitterRatio ?? 0.2));
+  const random = options.random ?? Math.random;
+  const exponent = Math.min(Math.max(0, Math.floor(attempt) - 1), 16);
+  const expDelay = Math.min(maxDelayMs, baseDelayMs * 2 ** exponent);
+  const sample = Math.min(1, Math.max(0, random()));
+  return Math.max(1, Math.round(expDelay * (1 - jitterRatio + jitterRatio * sample)));
+}
+
 export interface HostShell {
   readonly agents: ConfiguredAgent[];
   readonly serverId: string;
@@ -352,6 +436,11 @@ export function createHostShell({
   channelPackage,
   eventSourceStartDelayMs = 2_000,
   channelDisconnectTimeoutMs = 2_000,
+  channelReconnectBaseDelayMs = 2_000,
+  channelReconnectMaxDelayMs = 60_000,
+  channelReconnectJitterRatio = 0.2,
+  channelClockJumpThresholdMs = 30_000,
+  nowMs = () => Date.now(),
   execFileImpl = execFile,
   managedCliForAgent = (agent: ConfiguredAgent) => managedOfficialLarkCli(agent, env),
   reconcileAgentWorkspaceImpl = reconcileAgentWorkspace,
@@ -365,6 +454,11 @@ export function createHostShell({
   channelPackage?: ChannelPackage;
   eventSourceStartDelayMs?: number;
   channelDisconnectTimeoutMs?: number;
+  channelReconnectBaseDelayMs?: number;
+  channelReconnectMaxDelayMs?: number;
+  channelReconnectJitterRatio?: number;
+  channelClockJumpThresholdMs?: number;
+  nowMs?: () => number;
   execFileImpl?: typeof execFile;
   managedCliForAgent?: (agent: ConfiguredAgent) => ReturnType<typeof managedOfficialLarkCli>;
   reconcileAgentWorkspaceImpl?: typeof reconcileAgentWorkspace;
@@ -1096,27 +1190,6 @@ export function createHostShell({
     log,
   });
 
-  const startChannelSource = (agent: ConfiguredAgent, callbacks: { onConnectFail?(error: unknown): void; onFatal?(error: Error): void }): LarkChannel => {
-    const { createLarkChannel } = channelPackage ?? channelSdk as unknown as ChannelPackage;
-    log(`入站(createLarkChannel): agent=${agent.name} app=${agent.feishuAppId} (群需@)`);
-    log(`回复方式 agent=${agent.name} mode=${cardReplyAgent(agent.agentId) ? "card(流式卡片)" : "cli(命令行回复)"}`);
-    const channel = createLarkChannel(buildLarkChannelOptions(agent, {
-      onUnrecoverable: (error: unknown) => {
-        log(`keepalive 无法恢复事件连接 agent=${agent.name}`);
-        callbacks.onFatal?.(error instanceof Error ? error : new Error("keepalive unrecoverable"));
-      },
-    }));
-    interactionChannels.set(agent.agentId, channel);
-    channel.on(channelBusiness.handlers(agent, channel));
-    channelBusiness.registerReadReceipts(agent, channel.dispatcher);
-    channel.connect().then(() => {
-      channelBusiness.registerCardActions(agent, channel.dispatcher);
-      return channelBusiness.connected(agent, channel, callbacks.onFatal).then(() => replayPendingDocumentComments(agent, channel));
-    })
-      .catch((error: unknown) => { log(`channel.connect 失败 agent=${agent.name}`); callbacks.onConnectFail?.(error); });
-    return channel;
-  };
-
   let eventSourceStop: () => void | Promise<void> = () => {};
   let eventSourceStartTimer: NodeJS.Timeout | null = null;
   let requestOrderedShutdown: (reason: string, exitCode?: number) => Promise<void> = async () => {};
@@ -1165,10 +1238,19 @@ export function createHostShell({
     }
     const profileAgents = agents.filter((agent) => agent.feishuProfile);
     if (!profileAgents.length) { log("未配置 channel 事件源，入站不启动"); return; }
+    interface AgentChannelController {
+      agent: ConfiguredAgent;
+      channel: LarkChannel | null;
+      generation: number;
+      attempt: number;
+      lastAttemptAtMs: number;
+      reconnectTimer: NodeJS.Timeout | null;
+      reconnecting: boolean;
+    }
     const channels: LarkChannel[] = [];
     const channelOwners = new Map<LarkChannel, ConfiguredAgent>();
     const activeChannels = new Map<string, LarkChannel>();
-    const reconnectFns = new Map<string, () => void>();
+    const controllers = new Map<string, AgentChannelController>();
     const retryTimers = new Set<NodeJS.Timeout>();
     let droughtTimer: NodeJS.Timeout | null = null;
     const droughtMaintenance = new Map<string, {
@@ -1179,7 +1261,7 @@ export function createHostShell({
       closed: boolean;
       failureRecorded: boolean;
     }>();
-    const eventSourceStartedMs = Date.now();
+    const eventSourceStartedMs = nowMs();
     let fataling = false;
     const disconnectSafely = (channel: LarkChannel): Promise<void> => {
       try { return Promise.resolve(channel.disconnect?.()); }
@@ -1189,13 +1271,214 @@ export function createHostShell({
       const timer = setTimeout(() => reject(new Error("channel disconnect timeout")), channelDisconnectTimeoutMs);
       disconnectSafely(channel).then(() => { clearTimeout(timer); resolve(); }, (error) => { clearTimeout(timer); reject(error); });
     });
-    const connectCandidate = async (agent: ConfiguredAgent, activateImmediately = false): Promise<{
-      channel: LarkChannel; activate(): void;
+    const ensureController = (agent: ConfiguredAgent): AgentChannelController => {
+      let ctrl = controllers.get(agent.agentId);
+      if (!ctrl) {
+        ctrl = {
+          agent,
+          channel: null,
+          generation: 0,
+          attempt: 0,
+          lastAttemptAtMs: 0,
+          reconnectTimer: null,
+          reconnecting: false,
+        };
+        controllers.set(agent.agentId, ctrl);
+      } else {
+        ctrl.agent = agent;
+      }
+      return ctrl;
+    };
+    const cancelPendingReconnect = (ctrl: AgentChannelController): void => {
+      if (!ctrl.reconnectTimer) return;
+      clearTimeout(ctrl.reconnectTimer);
+      retryTimers.delete(ctrl.reconnectTimer);
+      ctrl.reconnectTimer = null;
+    };
+    const detachChannel = (ctrl: AgentChannelController, channel: LarkChannel): void => {
+      const index = channels.indexOf(channel);
+      if (index >= 0) channels.splice(index, 1);
+      channelOwners.delete(channel);
+      if (activeChannels.get(ctrl.agent.agentId) === channel) activeChannels.delete(ctrl.agent.agentId);
+      if (interactionChannels.get(ctrl.agent.agentId) === channel) interactionChannels.delete(ctrl.agent.agentId);
+      if (ctrl.channel === channel) ctrl.channel = null;
+    };
+    const markReconnectingStatus = (agent: ConfiguredAgent): void => {
+      const status = hostState.readStatus(agent);
+      const latestConnected = Math.max(
+        Date.parse(String(status.connectedAt || "")) || 0,
+        Date.parse(String(status.reconnectedAt || "")) || 0,
+      );
+      hostState.updateStatus(agent, {
+        reconnectingAt: new Date(Math.max(nowMs(), latestConnected + 1)).toISOString(),
+      });
+    };
+    const formatDelayLabel = (delayMs: number): string =>
+      delayMs >= 1_000 ? `${Math.round(delayMs / 1_000)}s` : `${delayMs}ms`;
+    const failEventSource = (agent: ConfiguredAgent, error: unknown): void => {
+      if (fataling || shuttingDown) return;
+      fataling = true;
+      for (const timer of retryTimers) clearTimeout(timer);
+      retryTimers.clear();
+      for (const ctrl of controllers.values()) {
+        ctrl.reconnectTimer = null;
+        ctrl.reconnecting = false;
+      }
+      const permanentAuth = isPermanentFeishuCredentialError(error);
+      const message = `channel 入站不可用 agent=${agent.name}: ${permanentAuth ? "认证失败" : "初始化失败"}`;
+      hostState.recordStatusError(agent, message);
+      log(`${message}；整进程退出，请修复凭证/配置后重启`);
+      requestOrderedShutdown(message, 1);
+    };
+    let connectAgent!: (ctrl: AgentChannelController) => void;
+    const scheduleReconnect = (
+      ctrl: AgentChannelController,
+      failedChannel: LarkChannel | null,
+      reason: string,
+      error: unknown,
+    ): void => {
+      if (shuttingDown || fataling) return;
+      if (isPermanentFeishuCredentialError(error)) {
+        failEventSource(ctrl.agent, error);
+        return;
+      }
+      if (failedChannel && ctrl.channel !== failedChannel) return;
+      if (ctrl.reconnecting) return;
+      ctrl.reconnecting = true;
+      cancelPendingReconnect(ctrl);
+      const gen = ++ctrl.generation;
+      markReconnectingStatus(ctrl.agent);
+      const cleanup = failedChannel
+        ? disconnectWithinBound(failedChannel).catch((disconnectError) => {
+            const outcome = /timeout/i.test(errorMessage(disconnectError)) ? "超时" : "失败";
+            log(`重连清理旧 channel disconnect ${outcome}（继续重连） agent=${ctrl.agent.name}`);
+          })
+        : Promise.resolve();
+      void cleanup.finally(() => {
+        if (failedChannel) detachChannel(ctrl, failedChannel);
+        if (ctrl.generation !== gen) return;
+        if (shuttingDown || fataling) {
+          ctrl.reconnecting = false;
+          return;
+        }
+        const now = nowMs();
+        if (ctrl.attempt > 0 && ctrl.lastAttemptAtMs > 0
+          && now - ctrl.lastAttemptAtMs >= channelClockJumpThresholdMs + 20_000) {
+          log(`检测到时钟跳跃，重置重连退避 agent=${ctrl.agent.name}`);
+          ctrl.attempt = 0;
+        }
+        ctrl.attempt += 1;
+        const delayMs = computeChannelReconnectDelayMs(ctrl.attempt, {
+          baseDelayMs: channelReconnectBaseDelayMs,
+          maxDelayMs: channelReconnectMaxDelayMs,
+          jitterRatio: channelReconnectJitterRatio,
+        });
+        const delayLabel = formatDelayLabel(delayMs);
+        hostState.recordStatusError(ctrl.agent, `${reason}，${delayLabel} 后重连（第 ${ctrl.attempt} 次）`);
+        log(`${reason}，${delayLabel} 后重连 agent=${ctrl.agent.name}（第 ${ctrl.attempt} 次）`);
+        const scheduledAt = nowMs();
+        const timer = setTimeout(() => {
+          retryTimers.delete(timer);
+          if (ctrl.reconnectTimer === timer) ctrl.reconnectTimer = null;
+          if (ctrl.generation !== gen) return;
+          if (shuttingDown || fataling) {
+            ctrl.reconnecting = false;
+            return;
+          }
+          const overshootMs = nowMs() - scheduledAt - delayMs;
+          if (overshootMs >= channelClockJumpThresholdMs) {
+            log(`检测到时钟跳跃(${Math.round(overshootMs / 1_000)}s)，重置重连退避 agent=${ctrl.agent.name}`);
+            ctrl.attempt = 0;
+          }
+          ctrl.reconnecting = false;
+          connectAgent(ctrl);
+        }, delayMs);
+        ctrl.reconnectTimer = timer;
+        retryTimers.add(timer);
+      });
+    };
+    connectAgent = (ctrl: AgentChannelController): void => {
+      if (shuttingDown || fataling) return;
+      cancelPendingReconnect(ctrl);
+      ctrl.reconnecting = false;
+      const agent = ctrl.agent;
+      const gen = ++ctrl.generation;
+      ctrl.lastAttemptAtMs = nowMs();
+      let channel: LarkChannel;
+      try {
+        const { createLarkChannel } = channelPackage ?? channelSdk as unknown as ChannelPackage;
+        log(`入站(createLarkChannel): agent=${agent.name} app=${agent.feishuAppId} (群需@)`);
+        log(`回复方式 agent=${agent.name} mode=${cardReplyAgent(agent.agentId) ? "card(流式卡片)" : "cli(命令行回复)"}`);
+        channel = createLarkChannel(buildLarkChannelOptions(agent, {
+          onUnrecoverable: (error: unknown) => {
+            if (shuttingDown || fataling || ctrl.generation !== gen) return;
+            log(`keepalive 无法恢复事件连接，触发进程内重连 agent=${agent.name}`);
+            scheduleReconnect(ctrl, channel, "keepalive 无法恢复事件连接", error);
+          },
+        }));
+      } catch (error) {
+        failEventSource(agent, error);
+        return;
+      }
+      ctrl.channel = channel;
+      channels.push(channel);
+      channelOwners.set(channel, agent);
+      activeChannels.set(agent.agentId, channel);
+      interactionChannels.set(agent.agentId, channel);
+      channel.on(channelBusiness.handlers(agent, channel));
+      channelBusiness.registerReadReceipts(agent, channel.dispatcher);
+      channel.connect()
+        .then(async () => {
+          if (shuttingDown || fataling || ctrl.generation !== gen) return;
+          channelBusiness.registerCardActions(agent, channel.dispatcher);
+          await channelBusiness.connected(agent, channel);
+          if (shuttingDown || fataling || ctrl.generation !== gen) return;
+          ctrl.attempt = 0;
+          await replayPendingDocumentComments(agent, channel).catch((error) => {
+            log(`document comment 恢复重放失败 agent=${agent.name}: ${errorMessage(error)}`);
+          });
+        })
+        .catch((error: unknown) => {
+          if (shuttingDown || fataling || ctrl.generation !== gen) return;
+          const reason = errorMessage(error) === "bot identity unavailable"
+            ? "bot identity 暂不可用"
+            : "channel.connect 失败";
+          log(`${reason} agent=${agent.name}`);
+          scheduleReconnect(ctrl, channel, reason, error);
+        });
+    };
+    const connectCandidate = async (agent: ConfiguredAgent): Promise<{
+      channel: LarkChannel; activate(): void; discard(): void;
     }> => {
       const { createLarkChannel } = channelPackage ?? channelSdk as unknown as ChannelPackage;
-      const channel = createLarkChannel(buildLarkChannelOptions(agent));
+      let channel!: LarkChannel;
+      let preActivationUnrecoverable: { error: unknown } | null = null;
+      let activated = false;
+      let discarded = false;
+      let rejectPreConnect: ((error: unknown) => void) | null = null;
+      channel = createLarkChannel(buildLarkChannelOptions(agent, {
+        onUnrecoverable: (error: unknown) => {
+          if (discarded || shuttingDown || fataling) return;
+          if (!activated) {
+            if (!preActivationUnrecoverable
+              || (!isPermanentFeishuCredentialError(preActivationUnrecoverable.error) && isPermanentFeishuCredentialError(error))) {
+              preActivationUnrecoverable = { error };
+            }
+            if (rejectPreConnect) {
+              const reject = rejectPreConnect;
+              rejectPreConnect = null;
+              reject(error ?? new Error("keepalive unrecoverable before candidate activation"));
+            }
+            return;
+          }
+          const ctrl = controllers.get(agent.agentId);
+          if (!ctrl || ctrl.channel !== channel) return;
+          log(`keepalive 无法恢复事件连接，触发进程内重连 agent=${ctrl.agent.name}`);
+          scheduleReconnect(ctrl, channel, "keepalive 无法恢复事件连接", error);
+        },
+      }));
       const handlers = channelBusiness.handlers(agent, channel);
-      let active = activateImmediately;
+      let active = false;
       const queuedMessages: Parameters<typeof handlers.message>[0][] = [];
       const queuedComments: Parameters<typeof handlers.comment>[0][] = [];
       channel.on({ ...handlers,
@@ -1205,23 +1488,57 @@ export function createHostShell({
           : Promise.resolve({ toast: { type: "info", content: "Agent 配置切换中，请稍后重试。" } }),
       });
       channelBusiness.registerReadReceipts(agent, channel.dispatcher);
+      const throwIfPreActivationUnrecoverable = (): void => {
+        if (!preActivationUnrecoverable) return;
+        throw preActivationUnrecoverable.error ?? new Error("keepalive unrecoverable before candidate activation");
+      };
       try {
-        await channel.connect();
+        const connectPromise = channel.connect();
+        // Prevent unhandled rejection if onUnrecoverable wins the race while connect() rejects later.
+        connectPromise.catch(() => {});
+        await new Promise<void>((resolve, reject) => {
+          if (preActivationUnrecoverable) {
+            reject(preActivationUnrecoverable.error ?? new Error("keepalive unrecoverable before candidate activation"));
+            return;
+          }
+          rejectPreConnect = reject;
+          connectPromise.then(
+            () => { rejectPreConnect = null; resolve(); },
+            (error) => { rejectPreConnect = null; reject(error); },
+          );
+        });
+        throwIfPreActivationUnrecoverable();
         if (!channel.botIdentity?.openId) throw new Error(`Agent ${agent.agentId} channel 已连接但 bot identity 不可用`);
         await channelBusiness.connected(agent, channel);
+        throwIfPreActivationUnrecoverable();
         await replayPendingDocumentComments(agent, channel);
-        let activated = false;
+        throwIfPreActivationUnrecoverable();
         const activate = (): void => {
-          if (activated) return;
+          if (activated || discarded) return;
           activated = true;
           active = true;
           channelBusiness.registerCardActions(agent, channel.dispatcher);
           for (const message of queuedMessages.splice(0)) handlers.message(message);
           for (const comment of queuedComments.splice(0)) void handlers.comment(comment);
+          if (preActivationUnrecoverable) {
+            const pending = preActivationUnrecoverable;
+            preActivationUnrecoverable = null;
+            const ctrl = controllers.get(agent.agentId);
+            if (ctrl && ctrl.channel === channel && !shuttingDown && !fataling) {
+              log(`keepalive 在候选 channel 激活前报告不可恢复，触发进程内重连 agent=${ctrl.agent.name}`);
+              scheduleReconnect(ctrl, channel, "keepalive 无法恢复事件连接", pending.error);
+            }
+          }
         };
-        if (activateImmediately) activate();
-        return { channel, activate };
+        const discard = (): void => {
+          discarded = true;
+          rejectPreConnect = null;
+          preActivationUnrecoverable = null;
+        };
+        return { channel, activate, discard };
       } catch (error) {
+        discarded = true;
+        rejectPreConnect = null;
         await disconnectWithinBound(channel).catch(() => {});
         throw error;
       }
@@ -1233,6 +1550,11 @@ export function createHostShell({
       if (droughtTimer) clearInterval(droughtTimer);
       for (const timer of retryTimers) clearTimeout(timer);
       retryTimers.clear();
+      for (const ctrl of controllers.values()) {
+        ctrl.reconnectTimer = null;
+        ctrl.reconnecting = false;
+        ctrl.generation += 1;
+      }
       log(`disconnect ${channels.length} 条事件连接…`);
       const closingChannels = [...channels];
       channelStopPromise = Promise.allSettled(closingChannels.map(disconnectWithinBound)).then((results) => {
@@ -1252,52 +1574,8 @@ export function createHostShell({
       });
       return channelStopPromise;
     };
-    const failEventSource = (agent: ConfiguredAgent, error: unknown): void => {
-      if (fataling || shuttingDown) return;
-      fataling = true;
-      for (const timer of retryTimers) clearTimeout(timer);
-      retryTimers.clear();
-      const authish = /secret|invalid|bot identity|10014|20005|unauthorized|forbidden/i.test(errorMessage(error));
-      const message = `channel 入站不可用 agent=${agent.name}: ${authish ? "认证失败" : "连接重试耗尽"}`;
-      hostState.recordStatusError(agent, message);
-      log(`${message}；整进程退出，请修复凭证/连接后重启`);
-      requestOrderedShutdown(message, 1);
-    };
     for (const agent of profileAgents) {
-      let retries = 0;
-      const tryChannel = (): void => {
-        let channel: LarkChannel;
-        const removeChannel = (): void => {
-          const index = channels.indexOf(channel);
-          if (index >= 0) channels.splice(index, 1);
-          channelOwners.delete(channel);
-          if (activeChannels.get(agent.agentId) === channel) activeChannels.delete(agent.agentId);
-        };
-        try {
-          channel = startChannelSource(agent, {
-            onFatal: (error) => failEventSource(agent, error),
-            onConnectFail: (error) => {
-              if (shuttingDown || fataling) return;
-              const authish = /secret|invalid|bot identity|10014|20005|unauthorized|forbidden/i.test(errorMessage(error));
-              if (authish || retries >= 5) { failEventSource(agent, error); return; }
-              const delay = Math.min(60, 5 * 2 ** retries++);
-              disconnectWithinBound(channel).then(() => {
-                if (shuttingDown || fataling) return;
-                removeChannel();
-                hostState.recordStatusError(agent, `channel.connect 失败，${delay}s 后重试`);
-                log(`channel.connect ${delay}s 后重试 agent=${agent.name}（第 ${retries} 次）`);
-                const timer = setTimeout(() => { retryTimers.delete(timer); tryChannel(); }, delay * 1_000);
-                retryTimers.add(timer);
-              }).catch((disconnectError) => failEventSource(agent, disconnectError));
-            },
-          });
-        } catch (error) { failEventSource(agent, error); return; }
-        channels.push(channel);
-        channelOwners.set(channel, agent);
-        activeChannels.set(agent.agentId, channel);
-      };
-      reconnectFns.set(agent.agentId, tryChannel);
-      tryChannel();
+      connectAgent(ensureController(agent));
       if (fataling) break;
     }
     hotUpsert = async (candidate): Promise<"added" | "updated" | "unchanged"> => {
@@ -1350,6 +1628,7 @@ export function createHostShell({
       if (oldChannel) {
         try { await disconnectWithinBound(oldChannel); }
         catch (error) {
+          nextConnection.discard();
           await disconnectWithinBound(nextChannel).catch(() => {});
           if (staged) await staged.rollback("hot update old channel rollback");
           else await runtimeHost.stop(candidate.agentId, "hot update old channel rollback");
@@ -1366,6 +1645,7 @@ export function createHostShell({
       if (staged) {
         try { await staged.commit(); }
         catch (error) {
+          nextConnection.discard();
           await disconnectWithinBound(nextChannel).catch(() => {});
           throw error;
         }
@@ -1377,17 +1657,19 @@ export function createHostShell({
         const profileIndex = profileAgents.findIndex((agent) => agent.agentId === candidate.agentId);
         profileAgents[profileIndex] = candidate;
       }
+      const ctrl = ensureController(candidate);
+      cancelPendingReconnect(ctrl);
+      ctrl.agent = candidate;
+      ctrl.channel = nextChannel;
+      ctrl.generation += 1;
+      ctrl.attempt = 0;
+      ctrl.lastAttemptAtMs = nowMs();
+      ctrl.reconnecting = false;
       channels.push(nextChannel);
       channelOwners.set(nextChannel, candidate);
       activeChannels.set(candidate.agentId, nextChannel);
       interactionChannels.set(candidate.agentId, nextChannel);
       nextConnection.activate();
-      reconnectFns.set(candidate.agentId, () => {
-        void connectCandidate(candidate, true).then(({ channel }) => {
-          channels.push(channel); channelOwners.set(channel, candidate); activeChannels.set(candidate.agentId, channel);
-          interactionChannels.set(candidate.agentId, channel);
-        }).catch((error) => failEventSource(candidate, error));
-      });
       interaction.syncAgent(candidate);
       await interaction.flushPending(candidate);
       reminder.pushSnapshot(candidate, "hot attach", true);
@@ -1420,6 +1702,8 @@ export function createHostShell({
         },
       ): void => {
         if (shuttingDown || fataling || maintenance.inFlight || maintenance.closed) return;
+        const ctrl = controllers.get(agent.agentId);
+        if (!ctrl || ctrl.channel !== channel || ctrl.reconnecting) return;
         if (activeChannels.get(agent.agentId) !== channel) return;
         const latestInboundAt = Date.parse(String(hostState.readStatus(agent).inboundVerifiedAt || ""));
         if (Number.isFinite(latestInboundAt) && (maintenance.baselineInboundAt === null || latestInboundAt > maintenance.baselineInboundAt)) {
@@ -1432,11 +1716,8 @@ export function createHostShell({
           maintenance.inFlight = false;
           maintenance.closed = true;
           if (shuttingDown || fataling) return;
-          if (activeChannels.get(agent.agentId) !== channel) return;
-          activeChannels.delete(agent.agentId);
-          channelOwners.delete(channel);
-          const index = channels.indexOf(channel);
-          if (index >= 0) channels.splice(index, 1);
+          if (activeChannels.get(agent.agentId) !== channel || ctrl.channel !== channel) return;
+          detachChannel(ctrl, channel);
           const droughtReconnectAt = new Date().toISOString();
           // 成功维护是中性活动；只有 disconnect 真失败才记录 recentErrors。
           hostState.appendStatusLog(agent, "activityLog", {
@@ -1445,7 +1726,7 @@ export function createHostShell({
             detail: `入站静默 ≥${droughtSec}s，本静默周期已完成一次预防性重连`,
           }, 80);
           hostState.updateStatus(agent, { droughtReconnectAt, droughtReconnectAbandonedAt: null });
-          reconnectFns.get(agent.agentId)?.();
+          connectAgent(ctrl);
           void runtimeHost.scanPendingInboxUpdates?.(agent.agentId)?.catch((error) => {
             log(`drought reconnect inbox scan failed agent=${agent.name}: ${errorMessage(error)}`);
           });

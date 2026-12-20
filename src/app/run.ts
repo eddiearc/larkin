@@ -66,6 +66,130 @@ async function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise
   });
 }
 
+export interface DaemonRestartPolicy {
+  maxRestarts: number;
+  windowMs: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+  healthyUptimeMs: number;
+}
+
+export const DEFAULT_DAEMON_RESTART_POLICY: DaemonRestartPolicy = {
+  maxRestarts: 5,
+  windowMs: 300_000,
+  baseDelayMs: 1_000,
+  maxDelayMs: 30_000,
+  healthyUptimeMs: 60_000,
+};
+
+export type DaemonRestartDecision =
+  | { restart: true; attempt: number; maxRestarts: number; delayMs: number }
+  | { restart: false; crashesInWindow: number; maxRestarts: number; windowMs: number };
+
+export interface ActiveUptimeClock {
+  /** Sample the underlying clock and return cumulative awake (non-sleep) milliseconds. */
+  now(): number;
+  /** Advance active time if elapsed since the previous sample is within (0, maxTickDeltaMs]. */
+  tick(): number;
+  /** Stop the periodic heartbeat timer if running. */
+  stop(): void;
+}
+
+export interface ActiveUptimeClockOptions {
+  /** Underlying timestamp source in milliseconds (defaults to monotonic performance.now()). */
+  nowMs?: () => number;
+  /** Heartbeat sampling interval in milliseconds (defaults to 1_000ms). */
+  tickIntervalMs?: number;
+  /**
+   * Maximum per-sample delta counted as active uptime (defaults to tickIntervalMs * 5).
+   * Larger gaps indicate OS sleep/suspend (e.g. macOS lid close where Date.now() and
+   * CLOCK_MONOTONIC continue advancing) or a clock jump and are excluded from active uptime.
+   */
+  maxTickDeltaMs?: number;
+  /** Start the periodic heartbeat timer immediately (defaults to true). */
+  autoStart?: boolean;
+}
+
+/**
+ * Monotonic active-uptime clock that excludes system sleep and clock jumps by
+ * accumulating bounded heartbeat deltas. Works identically on macOS, Linux, and
+ * Windows without relying on platform-specific CLOCK_UPTIME_RAW syscalls.
+ */
+export function createActiveUptimeClock(options: ActiveUptimeClockOptions = {}): ActiveUptimeClock {
+  const sourceNowMs = options.nowMs ?? (() => performance.now());
+  const tickIntervalMs = Math.max(10, Math.floor(
+    typeof options.tickIntervalMs === "number" && Number.isFinite(options.tickIntervalMs) ? options.tickIntervalMs : 1_000,
+  ));
+  const maxTickDeltaMs = Math.max(tickIntervalMs, Math.floor(
+    typeof options.maxTickDeltaMs === "number" && Number.isFinite(options.maxTickDeltaMs) ? options.maxTickDeltaMs : tickIntervalMs * 5,
+  ));
+  let lastSampleMs = sourceNowMs();
+  let activeMs = 0;
+  let timer: NodeJS.Timeout | null = null;
+
+  const tick = (): number => {
+    const sample = sourceNowMs();
+    const delta = sample - lastSampleMs;
+    lastSampleMs = sample;
+    if (Number.isFinite(delta) && delta > 0 && delta <= maxTickDeltaMs) {
+      activeMs += delta;
+    }
+    return activeMs;
+  };
+
+  if (options.autoStart !== false) {
+    timer = setInterval(tick, tickIntervalMs);
+    timer.unref?.();
+  }
+
+  return {
+    now: tick,
+    tick,
+    stop(): void {
+      if (!timer) return;
+      clearInterval(timer);
+      timer = null;
+    },
+  };
+}
+
+/**
+ * Evaluate bounded supervisor restart policy for unexpected daemon exits.
+ * Both `now` and `launchedAt` should be readings from an active-uptime clock
+ * (such as `createActiveUptimeClock`) so system sleep neither triggers false
+ * healthy-uptime resets nor falsely expires the sliding crash window.
+ * Resets prior crash history after a healthy uptime run, applies capped
+ * exponential backoff (1s -> 2s -> 4s -> 8s -> 16s by default), and stops
+ * once the sliding-window budget is exhausted so permanent fatal failures
+ * cannot spin forever.
+ */
+export function evaluateDaemonRestart(
+  crashTimestamps: number[],
+  now: number,
+  launchedAt: number,
+  policy: DaemonRestartPolicy = DEFAULT_DAEMON_RESTART_POLICY,
+): DaemonRestartDecision {
+  if (policy.healthyUptimeMs > 0 && Number.isFinite(launchedAt) && launchedAt >= 0 && now - launchedAt >= policy.healthyUptimeMs) {
+    crashTimestamps.length = 0;
+  }
+  crashTimestamps.push(now);
+  const cutoff = now - policy.windowMs;
+  while (crashTimestamps.length > 0 && crashTimestamps[0] < cutoff) {
+    crashTimestamps.shift();
+  }
+  if (crashTimestamps.length > policy.maxRestarts) {
+    return {
+      restart: false,
+      crashesInWindow: crashTimestamps.length,
+      maxRestarts: policy.maxRestarts,
+      windowMs: policy.windowMs,
+    };
+  }
+  const attempt = crashTimestamps.length;
+  const delayMs = Math.min(policy.maxDelayMs, policy.baseDelayMs * 2 ** (attempt - 1));
+  return { restart: true, attempt, maxRestarts: policy.maxRestarts, delayMs };
+}
+
 export async function stopDashboardWithinBound(
   child: ChildProcess,
   configDir: string,
@@ -228,16 +352,38 @@ export async function main(): Promise<void> {
     ? { command: process.execPath, args: [path.resolve(process.env.LARKIN_TEST_DAEMON_SCRIPT)] }
     : internalCommandSpec("runtime-process", [], runtimeEnv);
   let daemon!: ChildProcess;
+  let daemonLaunchedAt = -1;
   const daemonCrashes: number[] = [];
   let daemonRestartTimer: NodeJS.Timeout | null = null;
+  const dryRunPolicyOverride = (name: string, fallback: number): number => {
+    if (!argv.includes("--dry-run") || process.env.LARKIN_FEISHU_DRYRUN !== "1") return fallback;
+    const raw = process.env[name];
+    if (raw === undefined || raw === "") return fallback;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  };
+  const daemonRestartPolicy: DaemonRestartPolicy = {
+    maxRestarts: Math.max(1, Math.floor(dryRunPolicyOverride("LARKIN_TEST_DAEMON_RESTART_MAX_ATTEMPTS", DEFAULT_DAEMON_RESTART_POLICY.maxRestarts))),
+    windowMs: dryRunPolicyOverride("LARKIN_TEST_DAEMON_RESTART_WINDOW_MS", DEFAULT_DAEMON_RESTART_POLICY.windowMs),
+    baseDelayMs: dryRunPolicyOverride("LARKIN_TEST_DAEMON_RESTART_BASE_MS", DEFAULT_DAEMON_RESTART_POLICY.baseDelayMs),
+    maxDelayMs: dryRunPolicyOverride("LARKIN_TEST_DAEMON_RESTART_MAX_MS", DEFAULT_DAEMON_RESTART_POLICY.maxDelayMs),
+    healthyUptimeMs: dryRunPolicyOverride("LARKIN_TEST_DAEMON_HEALTHY_UPTIME_MS", DEFAULT_DAEMON_RESTART_POLICY.healthyUptimeMs),
+  };
+  const activeClockTickMs = daemonRestartPolicy.healthyUptimeMs > 0
+    ? Math.min(1_000, Math.max(50, Math.floor(daemonRestartPolicy.healthyUptimeMs / 4)))
+    : 1_000;
+  const daemonActiveClock = createActiveUptimeClock({
+    tickIntervalMs: activeClockTickMs,
+    maxTickDeltaMs: activeClockTickMs * 5,
+  });
   let resolveDaemonFinal: ((result: { code: number | null; signal: NodeJS.Signals | null }) => void) | null = null;
   const daemonFinal = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => { resolveDaemonFinal = resolve; });
 
   // Erlang-style supervision: the supervisor restarts the daemon with a bounded
-  // recovery budget (3 restarts per 60s window, exponential backoff) instead of
-  // exiting on transient failures (e.g. network/proxy ECONNRESET during Feishu
-  // auth). Only when the budget is exhausted does the supervisor exit so the
-  // external process manager (launchd) takes over as the final respawn layer.
+  // recovery budget (5 restarts per 5-minute window, 1s->2s->4s->8s->16s capped
+  // exponential backoff, reset after 60s healthy uptime) so brief external outages
+  // cannot burn the budget in <2s, while permanent fatal failures still exit
+  // cleanly so an external process manager (launchd) can take over.
   let initialRefreshPending = true;
   const launchDaemon = (): void => {
     if (initialRefreshPending) initialRefreshPending = false;
@@ -247,6 +393,7 @@ export async function main(): Promise<void> {
       resolveDaemonFinal?.({ code: null, signal: null });
       return;
     }
+    daemonLaunchedAt = daemonActiveClock.now();
     daemon = spawn(daemonSpec.command, daemonSpec.args, { env: runtimeEnv, stdio: "inherit" });
     for (const agent of agents) traceProcessBoundary(runtimeEnv, "supervisor:daemon-spawned", { configDir, agentId: agent.agentId, targetDir: path.join(configDir, "providers", "pi", agent.agentId), childPid: daemon.pid ?? null });
     daemon.once("exit", (code, signal) => {
@@ -254,16 +401,14 @@ export async function main(): Promise<void> {
         resolveDaemonFinal?.({ code, signal });
         return;
       }
-      const now = Date.now();
-      daemonCrashes.push(now);
-      while (daemonCrashes[0] < now - 60_000) daemonCrashes.shift();
-      if (daemonCrashes.length > 3) {
-        console.error(`✗ daemon 60 秒内连续退出超过 3 次；统一 supervisor 退出，交由外部进程管理器重启`);
+      const decision = evaluateDaemonRestart(daemonCrashes, daemonActiveClock.now(), daemonLaunchedAt, daemonRestartPolicy);
+      if (!decision.restart) {
+        console.error(`✗ daemon ${Math.round(decision.windowMs / 1_000)} 秒内连续退出超过 ${decision.maxRestarts} 次；统一 supervisor 退出，交由外部进程管理器重启`);
         resolveDaemonFinal?.({ code, signal });
         return;
       }
-      const delay = 250 * 2 ** (daemonCrashes.length - 1);
-      console.error(`[start] daemon 异常退出，${delay}ms 后重启（${daemonCrashes.length}/3）`);
+      const delay = decision.delayMs;
+      console.error(`[start] daemon 异常退出，${delay}ms 后重启（${decision.attempt}/${decision.maxRestarts}）`);
       daemonRestartTimer = setTimeout(() => {
         daemonRestartTimer = null;
         if (stopping) return;
@@ -371,6 +516,7 @@ export async function main(): Promise<void> {
   // A closed terminal would otherwise end the supervisor without a trace; stop the same way as SIGTERM.
   process.once("SIGHUP", () => requestStop("SIGTERM", "SIGHUP"));
   const daemonResult = await daemonFinal;
+  daemonActiveClock.stop();
   try { cleanupStaleAgentControlSocket(configDir, controlToken); }
   catch (error) {
     console.error(`✗ daemon control socket 清理失败：${error instanceof Error ? error.message : String(error)}`);

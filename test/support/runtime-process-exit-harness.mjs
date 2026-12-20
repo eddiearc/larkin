@@ -43,7 +43,7 @@ const channelPackage = {
       connect() {
         fs.writeFileSync(readyFile, "ready");
         return mode === "fatal"
-          ? Promise.reject(new Error("unauthorized channel canary"))
+          ? Promise.reject(new Error("failed to get tenant_access_token, code: 10014, msg: app secret invalid"))
           : Promise.resolve();
       },
       disconnect() {

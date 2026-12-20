@@ -179,12 +179,11 @@ export class HostChannelBusiness {
     this.options.state.updateStatus(agent, { connectedAt: this.now().toISOString(), connectedVia: via, reconnectingAt: null });
   }
 
-  async connected(agent: ChannelAgent, channel: ConnectedChannel, onFatal?: (error: Error) => void): Promise<void> {
+  async connected(agent: ChannelAgent, channel: ConnectedChannel): Promise<void> {
     const identity = channel.botIdentity || null;
     if (!identity?.openId) {
       this.log(`createLarkChannel 已连接但未取到 botIdentity agent=${agent.name}`);
-      onFatal?.(new Error("bot identity unavailable"));
-      return;
+      throw new Error("bot identity unavailable");
     }
     let avatarUrl: string | null = null;
     let botName = identity.name || null;

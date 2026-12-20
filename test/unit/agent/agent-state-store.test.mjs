@@ -602,28 +602,24 @@ test("delivery anchors stay bounded and keep the anchors a reminder context stil
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
-test("Bot-owned delivery anchors stay distinct from inbound messages and survive reminder cleanup", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-state-owned-anchor-"));
+test("clearing a reminder keeps the target of the message it was anchored to", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "larkin-state-reminder-message-anchor-"));
   try {
     const { createAgentStateStore } = await import(moduleUrl);
-    const store = createAgentStateStore(root, "cli_ownedAnchorA1");
-    store.appendNdjson("inbox", { message_id: "om_inbound_other", chat_id: "oc_room", content: "hi" });
-    store.pollInbox({ target: "chat:oc_room", limit: 1 });
-    store.bindInboxDeliveryAnchor("om_reminder_only", "chat:oc_room");
-    store.bindInboxDeliveryAnchor("om_bot_sent", "chat:oc_room", { owned: true });
-    // Rebinding an already-owned anchor without `{ owned: true }` keeps its ownership.
-    store.bindInboxDeliveryAnchor("om_bot_sent", "chat:oc_room");
-
-    const reloaded = createAgentStateStore(root, "cli_ownedAnchorA1");
-    assert.equal(reloaded.resolveOwnedMessageTarget("om_bot_sent"), "chat:oc_room");
-    assert.equal(reloaded.resolveOwnedMessageTarget("om_inbound_other"), null, "inbound messages are not Bot-owned");
-    assert.equal(reloaded.resolveOwnedMessageTarget("om_reminder_only"), null, "unowned reminder anchors are not Bot-owned");
-
-    reloaded.appendNdjson("inbox", { kind: "reminder", message_id: "rem_owned_cleanup", target: "runtime:reminder",
-      reminderId: "reminder-owned", deliveryTarget: "chat:oc_room", deliveryAnchor: "om_bot_sent", content: "fire" });
-    reloaded.pollInbox({ target: "runtime:reminder", limit: 1 });
-    reloaded.clearCurrentReminder("reminder-owned");
-    assert.equal(reloaded.resolveOwnedMessageTarget("om_bot_sent"), "chat:oc_room", "clearing a reminder preserves an owned anchor");
+    const store = createAgentStateStore(root, "cli_reminderMessageA1");
+    for (const [anchor, clear] of [
+      ["om_sent_audited", () => store.clearCurrentReminder("reminder-om_sent_audited")],
+      ["om_sent_turn_end", () => store.clearCurrentReminders()],
+    ]) {
+      store.bindInboxDeliveryAnchor(anchor, "chat:oc_sent_room");
+      store.appendNdjson("inbox", { kind: "reminder", message_id: `rem_${anchor}`, target: "runtime:reminder",
+        reminderId: `reminder-${anchor}`, deliveryTarget: "chat:oc_sent_room", deliveryAnchor: anchor, content: "fire" });
+      store.pollInbox({ target: "runtime:reminder", limit: 1 });
+      assert.equal(store.resolveCurrentReminders().length, 1);
+      clear();
+      assert.deepEqual(store.resolveCurrentReminders(), []);
+      assert.equal(store.resolveInboxMessageTarget(anchor), "chat:oc_sent_room", anchor);
+    }
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -153,8 +153,8 @@ interface InboxStateFile {
   version: 2;
   targets: Record<string, InboxTargetState>;
   messages: Record<string, { target: string; seq: number; kind?: string }>;
-  /** Pinned reminder anchors and Bot-owned outbound anchors that survive the bounded messages index. */
-  delivery_anchors?: Record<string, { target: string; owned?: true }>;
+  /** Pinned message targets that survive the bounded messages index. */
+  delivery_anchors?: Record<string, { target: string }>;
   last_source?: InboxSourceState;
   turn_polled?: Array<{ target: string; message_id: string }>;
   /** Consumed reminder contexts for the guarded outbound hook; not an IM ledger. */
@@ -204,10 +204,9 @@ function normalizeInboxState(value: unknown): InboxStateFile {
     for (const [messageId, candidate] of Object.entries(rawAnchors)) {
       if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
       const target = (candidate as { target?: unknown }).target;
-      const owned = (candidate as { owned?: unknown }).owned === true;
       if (typeof target === "string" && isUserDeliveryTarget(target)) {
         state.delivery_anchors ??= {};
-        state.delivery_anchors[messageId] = owned ? { target, owned: true } : { target };
+        state.delivery_anchors[messageId] = { target };
       }
     }
   }
@@ -1205,11 +1204,11 @@ export class AgentStateStore {
   }
 
   /**
-   * Pin a message this Agent may write to outside the bounded message index: a fired reminder's
+   * Pin a message's target outside the bounded message index: a fired reminder's
    * user-facing anchor, a card someone interacted with, or a message the Agent sent. Past 4096
    * anchors the oldest are dropped, except those a reminder context still references.
    */
-  bindInboxDeliveryAnchor(messageId: string, target: string, options: { owned?: boolean } = {}): void {
+  bindInboxDeliveryAnchor(messageId: string, target: string): void {
     if (typeof messageId !== "string" || !messageId) throw new Error("Inbox delivery anchor requires message_id");
     const validAnchor = target.startsWith("document-comment:")
       ? /^doc_comment_[A-Za-z0-9_-]+$/.test(messageId)
@@ -1223,9 +1222,8 @@ export class AgentStateStore {
     this.withInboxLock(file, () => {
       const state = this.inboxState();
       state.delivery_anchors ??= {};
-      const owned = options.owned === true || state.delivery_anchors[messageId]?.owned === true;
       delete state.delivery_anchors[messageId];
-      state.delivery_anchors[messageId] = owned ? { target: canonicalTarget, owned: true } : { target: canonicalTarget };
+      state.delivery_anchors[messageId] = { target: canonicalTarget };
       const anchors = Object.keys(state.delivery_anchors);
       if (anchors.length > MAX_DELIVERY_ANCHORS) {
         const referenced = new Set((state.reminder_contexts ?? []).flatMap((context) => context.delivery_anchor ? [context.delivery_anchor] : []));
@@ -1250,16 +1248,6 @@ export class AgentStateStore {
       delete state.delivery_anchors?.[messageId];
       if (state.delivery_anchors && Object.keys(state.delivery_anchors).length === 0) delete state.delivery_anchors;
       this.writeJson("inboxState", state);
-    });
-  }
-
-  /** Resolve the target of a message locally proven to be owned by this Bot (sent or verified owned). */
-  resolveOwnedMessageTarget(messageId: string): string | null {
-    return this.withInboxLock(this.file("inbox"), () => {
-      const pinned = this.inboxState().delivery_anchors?.[messageId];
-      if (!pinned?.owned) return null;
-      return targetKeyOfInboxEnvelope({ message_id: messageId, target: pinned.target,
-        ...(pinned.target.startsWith("document-comment:") ? { kind: "document_comment" } : {}) });
     });
   }
 
@@ -1343,9 +1331,10 @@ export class AgentStateStore {
       if (contexts.length) state.reminder_contexts = contexts;
       else delete state.reminder_contexts;
       delete state.last_reminder;
-      if (cleared.delivery_anchor && !contexts.some((reminder) => reminder.delivery_anchor === cleared.delivery_anchor)
-        && !this.hasPendingReminderDeliveryAnchor(cleared.delivery_anchor)
-        && !state.delivery_anchors?.[cleared.delivery_anchor]?.owned) {
+      // Only a comment anchor belongs to the reminder alone. An om_ anchor may also be a message this
+      // Agent sent or a pressed card, so it stays until the anchor cap evicts it.
+      if (cleared.delivery_anchor?.startsWith("doc_comment_") && !contexts.some((reminder) => reminder.delivery_anchor === cleared.delivery_anchor)
+        && !this.hasPendingReminderDeliveryAnchor(cleared.delivery_anchor)) {
         delete state.delivery_anchors?.[cleared.delivery_anchor];
         if (state.delivery_anchors && Object.keys(state.delivery_anchors).length === 0) delete state.delivery_anchors;
       }
@@ -1353,15 +1342,14 @@ export class AgentStateStore {
     });
   }
 
-  /** Expire all consumed reminder contexts and their temporary routing anchors at turn end. */
+  /** Expire all consumed reminder contexts and their temporary comment anchors at turn end. */
   clearCurrentReminders(): void {
     this.withInboxLock(this.file("inbox"), () => {
       const state = this.inboxState();
       const contexts = state.reminder_contexts ?? [];
       if (!contexts.length && !state.last_reminder) return;
       for (const context of contexts) {
-        if (context.delivery_anchor && !this.hasPendingReminderDeliveryAnchor(context.delivery_anchor)
-          && !state.delivery_anchors?.[context.delivery_anchor]?.owned) {
+        if (context.delivery_anchor?.startsWith("doc_comment_") && !this.hasPendingReminderDeliveryAnchor(context.delivery_anchor)) {
           delete state.delivery_anchors?.[context.delivery_anchor];
         }
       }

@@ -20,7 +20,7 @@ import {
   ProcessingEyeOrchestrator,
   shouldShowProcessingEye,
 } from "./host-processing-eye.js";
-import { projectInboxEnvelope, targetKeyOfInboxEnvelope } from "../agent/inbox-projection.js";
+import { consumedDeliveryMessageIds, inboxRowIsUnconsumedWakingBacklog, projectInboxEnvelope, targetKeyOfInboxEnvelope } from "../agent/inbox-projection.js";
 import { HostReminderOrchestrator } from "../agent/host-reminder-orchestrator.js";
 import { boundedInboxAuditDiagnostic, InboxAuditHeartbeat, INBOX_AUDIT_CADENCE_MS } from "../agent/inbox-audit-heartbeat.js";
 import { discardInboxAuditTargetRetry, enqueueInboxAuditTargetRetry, hasPendingInboxAuditTargets, inboxAuditRegistryFile, inboxAuditRetryFile, observeInboxAuditTarget, reconcileInboxAuditTargetRetries } from "../agent/missed-outbound-scan.js";
@@ -303,9 +303,13 @@ export interface HostShell {
   resumeSession(agent: ConfiguredAgent, runtime: string): string | null;
   ingest(agentId: string, event: FeishuInboundEvent, options?: { wake?: boolean }): Promise<void>;
   upsertAgent(agent: ConfiguredAgent): Promise<"added" | "updated" | "unchanged">;
-  resetSession(agentId: string, waitReadyMs?: number): Promise<{
+  resetSession(agentId: string, waitReadyMs?: number, options?: { force?: boolean }): Promise<{
     resetCommitted: boolean; generationChanged: boolean; sessionChanged: boolean; turns: number;
     runtimeReady: boolean; channelConnected: boolean; reconnecting: boolean; pendingCount: number;
+    /** Forced reset only: waking deliveries re-armed for the fresh session. */
+    rearmedCount: number;
+    /** Forced reset only: the kept backlog was handed to the fresh session, so it is not a fresh scenario. */
+    backlogReplayed: boolean;
     readyForFreshScenario: boolean; inboundObserved: false;
     code?: string; error?: string;
   }>;
@@ -441,6 +445,7 @@ export function createHostShell({
   channelReconnectJitterRatio = 0.2,
   channelClockJumpThresholdMs = 30_000,
   nowMs = () => Date.now(),
+  redeliveryDelayMs = 5_000,
   execFileImpl = execFile,
   managedCliForAgent = (agent: ConfiguredAgent) => managedOfficialLarkCli(agent, env),
   reconcileAgentWorkspaceImpl = reconcileAgentWorkspace,
@@ -459,6 +464,7 @@ export function createHostShell({
   channelReconnectJitterRatio?: number;
   channelClockJumpThresholdMs?: number;
   nowMs?: () => number;
+  redeliveryDelayMs?: number;
   execFileImpl?: typeof execFile;
   managedCliForAgent?: (agent: ConfiguredAgent) => ReturnType<typeof managedOfficialLarkCli>;
   reconcileAgentWorkspaceImpl?: typeof reconcileAgentWorkspace;
@@ -1194,6 +1200,9 @@ export function createHostShell({
   let eventSourceStartTimer: NodeJS.Timeout | null = null;
   let requestOrderedShutdown: (reason: string, exitCode?: number) => Promise<void> = async () => {};
   let hotUpsert: ((agent: ConfiguredAgent) => Promise<"added" | "updated" | "unchanged">) | null = null;
+  // An Agent being hot-attached joins `agents` only after its Runtime and channel are up.
+  // Its Runtime already emits session and status events while starting; they resolve here.
+  const attachingAgents = new Map<string, ConfiguredAgent>();
   const startEventSource = (): void => {
     let shuttingDown = false;
     const startChild = (agent: ConfiguredAgent, command: string, args: string[], childEnv: NodeJS.ProcessEnv = process.env): void => {
@@ -1578,7 +1587,7 @@ export function createHostShell({
       connectAgent(ensureController(agent));
       if (fataling) break;
     }
-    hotUpsert = async (candidate): Promise<"added" | "updated" | "unchanged"> => {
+    const hotUpsertUnregistered = async (candidate: ConfiguredAgent): Promise<"added" | "updated" | "unchanged"> => {
       if (shuttingDown || fataling) throw new Error("HostShell 正在关闭或 channel 不可用");
       const index = agents.findIndex((agent) => agent.agentId === candidate.agentId);
       const previous = index >= 0 ? agents[index] : null;
@@ -1681,6 +1690,11 @@ export function createHostShell({
         }, null, 2), { mode: 0o600 });
       } catch (error) { log(`daemon ownership 更新失败: ${errorMessage(error)}`); }
       return previous ? "updated" : "added";
+    };
+    hotUpsert = async (candidate) => {
+      attachingAgents.set(candidate.agentId, candidate);
+      try { return await hotUpsertUnregistered(candidate); }
+      finally { if (attachingAgents.get(candidate.agentId) === candidate) attachingAgents.delete(candidate.agentId); }
     };
 
     // 预防性重连 watchdog：连接自称健康但长期零入站事件 → 疑似僵尸连接（ws 活着、飞书事件路由死了，
@@ -1792,7 +1806,7 @@ export function createHostShell({
   };
 
   const onRuntimeEvent = (message: RuntimeHostEvent): void => {
-    const agent = agents.find((candidate) => candidate.agentId === message.agentId);
+    const agent = agents.find((candidate) => candidate.agentId === message.agentId) ?? attachingAgents.get(message.agentId);
     if (!agent) return;
     if (message.type === "runtime") {
       try { if (cardReplyAgent(message.agentId)) streamReplies.observe(message.agentId, message.event); }
@@ -1827,7 +1841,7 @@ export function createHostShell({
       if (message.status === "active") {
         const redeliveryTimer = setTimeout(() => {
           void reminder.redeliverUnread(agent).catch((error) => log("启动补投失败", errorMessage(error)));
-        }, 5_000);
+        }, redeliveryDelayMs);
         redeliveryTimer.unref?.();
       }
       if (message.status === "error" && message.error) hostState.recordStatusError(agent, safeRuntimeStatusDiagnostic(message.error));
@@ -1944,9 +1958,10 @@ export function createHostShell({
       if (runtimeHost.isBusy?.(validated.agentId)) throw new Error(`Agent ${validated.agentId} 正在执行 turn，拒绝中断；请在 idle 后重试`);
       return hotUpsert(validated);
     },
-    async resetSession(agentId, waitReadyMs = 30_000): Promise<{
+    async resetSession(agentId, waitReadyMs = 30_000, options = {}): Promise<{
       resetCommitted: boolean; generationChanged: boolean; sessionChanged: boolean; turns: number;
       runtimeReady: boolean; channelConnected: boolean; reconnecting: boolean; pendingCount: number;
+      rearmedCount: number; backlogReplayed: boolean;
       readyForFreshScenario: boolean; inboundObserved: false;
       code?: string; error?: string;
     }> {
@@ -1972,7 +1987,13 @@ export function createHostShell({
           status.runtimeReadiness as { state?: "missing" | "unauthenticated" | "incompatible" | "ready" | "unavailable"; observedAt?: string } | undefined,
           daemonStartedAt,
         );
-        const pendingCount = stateStore(agent).withInboxTransaction(() => stateStore(agent).readNdjson("inbox").length);
+        const store = stateStore(agent);
+        const pendingCount = store.withInboxTransaction(() => {
+          const ledger = store.readJson<{ records?: Array<{ messageId?: unknown; status?: unknown }> }>("runtimeDeliveries", { records: [] });
+          const consumed = consumedDeliveryMessageIds(Array.isArray(ledger.records) ? ledger.records : []);
+          return store.readNdjson<Record<string, unknown>>("inbox")
+            .filter((row) => inboxRowIsUnconsumedWakingBacklog(row, consumed)).length;
+        });
         return { turns, runtimeReady, ...connectionState(status), pendingCount };
       };
       const initialProjection = readinessProjection();
@@ -1980,12 +2001,16 @@ export function createHostShell({
         new Error(`Agent ${agentId} channel is not connected`), { code: "channel_unavailable", ...initialProjection });
       if (initialProjection.reconnecting) throw Object.assign(
         new Error(`Agent ${agentId} channel is reconnecting`), { code: "channel_reconnecting", ...initialProjection });
+      const readinessBeforeReset = hostState.readStatus(agent).runtimeReadiness;
       markRuntimeTransition(agent, "Runtime session reset in progress");
       let reset;
-      try { reset = await runtimeHost.resetSession(agentId); }
+      try { reset = await runtimeHost.resetSession(agentId, { force: options.force === true }); }
       catch (error) {
+        // A refused reset changed nothing, so the status keeps the readiness it had before.
+        if (readinessBeforeReset !== undefined) hostState.updateStatus(agent, { runtimeReadiness: readinessBeforeReset });
         throw Object.assign(error instanceof Error ? error : new Error(String(error)), readinessProjection());
       }
+      const forced = { rearmedCount: reset.rearmedCount ?? 0, backlogReplayed: (reset.pendingCount ?? 0) > 0 };
       const record = agentStates.get(agentId);
       try {
         if (record) {
@@ -2007,7 +2032,7 @@ export function createHostShell({
       } catch (error) {
         const projection = readinessProjection();
         return { resetCommitted: true, generationChanged: reset.generationChanged, sessionChanged: reset.sessionChanged,
-          ...projection,
+          ...projection, ...forced,
           readyForFreshScenario: false, inboundObserved: false, code: "state_persistence_failed",
           error: error instanceof Error ? error.message : String(error) };
       }
@@ -2015,17 +2040,23 @@ export function createHostShell({
       let projection = readinessProjection();
       do {
         projection = readinessProjection();
-        if (projection.turns === 0 && projection.runtimeReady && projection.channelConnected && !projection.reconnecting && projection.pendingCount === 0) {
+        const reachable = projection.runtimeReady && projection.channelConnected && !projection.reconnecting;
+        // A forced reset handed the kept backlog to the fresh session; it succeeds once that session is reachable.
+        if (forced.backlogReplayed && reachable) {
           return { resetCommitted: true, generationChanged: reset.generationChanged, sessionChanged: reset.sessionChanged,
-            ...projection, readyForFreshScenario: true, inboundObserved: false };
+            ...projection, ...forced, readyForFreshScenario: false, inboundObserved: false };
+        }
+        if (projection.turns === 0 && reachable && projection.pendingCount === 0) {
+          return { resetCommitted: true, generationChanged: reset.generationChanged, sessionChanged: reset.sessionChanged,
+            ...projection, ...forced, readyForFreshScenario: true, inboundObserved: false };
         }
         if (Date.now() >= deadline) break;
         await new Promise<void>((resolve) => setTimeout(resolve, Math.min(25, Math.max(1, deadline - Date.now()))));
       } while (true);
       const unavailable = !projection.runtimeReady || !projection.channelConnected;
-      const contaminated = projection.turns > 0 || projection.pendingCount > 0;
+      const contaminated = !forced.backlogReplayed && (projection.turns > 0 || projection.pendingCount > 0);
       return { resetCommitted: true, generationChanged: reset.generationChanged, sessionChanged: reset.sessionChanged,
-        ...projection, readyForFreshScenario: false, inboundObserved: false,
+        ...projection, ...forced, readyForFreshScenario: false, inboundObserved: false,
         code: contaminated ? "fresh_scenario_contaminated" : unavailable ? "runtime_unavailable" : "reset_timeout",
         error: contaminated ? "reset committed but the fresh scenario was contaminated by a turn or Inbox arrival"
           : unavailable ? "reset committed but Runtime/channel readiness is unavailable"

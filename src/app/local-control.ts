@@ -25,6 +25,8 @@ export interface SessionResetResponse {
   ok: boolean; agentId: string; code?: string; error?: string;
   resetCommitted: boolean; generationChanged: boolean; sessionChanged: boolean; turns: number;
   runtimeReady: boolean; channelConnected: boolean; reconnecting: boolean; pendingCount: number;
+  /** Forced reset only: waking deliveries re-armed for the fresh session, and whether that backlog was handed over. */
+  rearmedCount?: number; backlogReplayed?: boolean;
   readyForFreshScenario: boolean; inboundObserved: false; readiness?: RuntimeReadiness;
 }
 export interface SessionRecoveryResponse {
@@ -34,7 +36,7 @@ export interface SessionRecoveryResponse {
   rearmedCount: number; replayStatus: "scheduled" | "pending" | "consumed" | "not_started";
   remainingPendingCount: number; readyForFreshScenario: boolean; inboundObserved: false; readiness?: RuntimeReadiness;
 }
-interface SessionResetControlRequest { operation: "session-reset"; agentId: string; authorization: string; waitReadyMs?: number }
+interface SessionResetControlRequest { operation: "session-reset"; agentId: string; authorization: string; waitReadyMs?: number; force?: boolean }
 interface SessionRecoveryControlRequest { operation: "session-recover"; agentId: string; authorization: string; reason: "context-overflow"; waitReadyMs?: number }
 type AgentControlRequest = AgentUpsertRequest | SessionResetControlRequest | SessionRecoveryControlRequest;
 type AgentControlPayload = Omit<AgentUpsertRequest, "authorization"> | Omit<SessionResetControlRequest, "authorization"> | Omit<SessionRecoveryControlRequest, "authorization">;
@@ -186,7 +188,8 @@ function parseRequest(line: string): AgentControlRequest {
     if (value.waitReadyMs !== undefined && (typeof value.waitReadyMs !== "number" || !Number.isSafeInteger(value.waitReadyMs) || value.waitReadyMs < 0 || value.waitReadyMs > 300_000)) {
       throw new Error("invalid session reset waitReadyMs");
     }
-    if (Object.keys(value).some((key) => !["agentId", "authorization", "operation", "waitReadyMs"].includes(key))) {
+    if (value.force !== undefined && typeof value.force !== "boolean") throw new Error("invalid session reset force");
+    if (Object.keys(value).some((key) => !["agentId", "authorization", "operation", "waitReadyMs", "force"].includes(key))) {
       throw new Error("session reset control request 包含未知字段");
     }
     return value as unknown as SessionResetControlRequest;
@@ -622,7 +625,7 @@ export function createAgentControlServer({
   larkinHome: string;
   authorityToken: string;
   upsert(request: AgentUpsertOperation): Promise<void>;
-  resetSession?(request: { agentId: string; waitReadyMs: number }): Promise<SessionResetResponse>;
+  resetSession?(request: { agentId: string; waitReadyMs: number; force: boolean }): Promise<SessionResetResponse>;
   recoverSession?(request: { agentId: string; reason: "context-overflow"; waitReadyMs: number }): Promise<SessionRecoveryResponse>;
   maxRememberedOperations?: number;
 }): { start(): Promise<void>; close(): Promise<void> } {
@@ -728,12 +731,15 @@ export function createAgentControlServer({
                 return;
               }
               const resetRequest = request;
-              let operation = resetInFlight.get(resetRequest.agentId);
+              // A forced and an ordinary reset of the same Agent are different requests; never coalesce them.
+              const flightKey = `${resetRequest.agentId}:${resetRequest.force === true ? "force" : "normal"}`;
+              let operation = resetInFlight.get(flightKey);
               if (!operation) {
                 const executeReset = async (): Promise<SessionResetResponse> => {
                   try {
                     if (!resetSession) throw new Error("session reset control unavailable");
-                    return await resetSession({ agentId: resetRequest.agentId, waitReadyMs: resetRequest.waitReadyMs ?? 30_000 });
+                    return await resetSession({ agentId: resetRequest.agentId, waitReadyMs: resetRequest.waitReadyMs ?? 30_000,
+                      force: resetRequest.force === true });
                   } catch (error) {
                     const code = typeof (error as { code?: unknown }).code === "string"
                       ? String((error as { code: string }).code)
@@ -756,10 +762,10 @@ export function createAgentControlServer({
                 let queued: Promise<SessionResetResponse>;
                 queued = executing.finally(() => {
                   if (agentQueues.get(resetRequest.agentId) === queued) agentQueues.delete(resetRequest.agentId);
-                  if (resetInFlight.get(resetRequest.agentId) === queued) resetInFlight.delete(resetRequest.agentId);
+                  if (resetInFlight.get(flightKey) === queued) resetInFlight.delete(flightKey);
                 });
                 agentQueues.set(resetRequest.agentId, queued);
-                resetInFlight.set(resetRequest.agentId, queued);
+                resetInFlight.set(flightKey, queued);
                 operation = queued;
               }
               const response = await operation;
@@ -987,14 +993,16 @@ export async function requestSessionReset({
   larkinHome,
   agentId,
   waitReadyMs = 30_000,
+  force = false,
 }: {
   larkinHome: string;
   agentId: string;
   waitReadyMs?: number;
+  force?: boolean;
 }): Promise<SessionResetResponse> {
   return requestAgentControl<SessionResetResponse>({
     larkinHome, timeoutMs: Math.max(1_000, waitReadyMs + 1_000),
-    request: { operation: "session-reset", agentId, waitReadyMs },
+    request: { operation: "session-reset", agentId, waitReadyMs, ...(force ? { force: true } : {}) },
   });
 }
 

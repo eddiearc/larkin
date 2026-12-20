@@ -575,17 +575,13 @@ async function spawnNativeTransparent(
 }
 
 /**
- * Bind a guarded `+messages-send` or `+messages-reply` to the chat/thread it lands in, when
- * Larkin knows it.
+ * Bind a guarded send, reply, or card update to the chat/thread it lands in, when Larkin knows it.
  *
- * `+messages-send` names its chat. A reply names a message: when the Agent's Inbox or delivery
- * anchors know that message, its target drives the after-write freshness notice and reminder
- * audit. Otherwise a syntactically valid `om_*` reply goes straight to Feishu, which decides
- * whether the bot is in the chat and whether the message exists; Larkin passes Feishu's refusal
- * back unchanged. Non-Feishu IDs (rem_, redeliver_, interaction_) are refused locally.
- *
- * Card updates (`im messages patch`/`update`) are handled separately by `resolveOwnedCardTarget`,
- * which requires proof that the target message belongs to this Runtime Bot.
+ * `+messages-send` names its chat. A reply or card update names a message: when the Agent's Inbox
+ * or delivery anchors know that message, its target drives the after-write freshness notice and
+ * reminder audit. Any other `om_*` message goes straight to Feishu, which decides whether the bot
+ * may reply to or edit it; Larkin passes Feishu's refusal back unchanged. Non-Feishu IDs (rem_,
+ * redeliver_, interaction_) are refused locally.
  */
 function guardedTarget(
   decision: Extract<LarkCliCommandDecision, { kind: "guarded" }>,
@@ -602,13 +598,12 @@ function guardedTarget(
   }
   const messageId = policyFlagValue(argv, "--message-id");
   if (!messageId) throw new Error(`${decision.operation} 写入缺少 --message-id`);
-  const target = store.resolveInboxMessageTarget(messageId);
-  if (target) return feishuImTarget(target);
   if (!/^om_[A-Za-z0-9_-]+$/.test(messageId)) {
     throw new Error(`${decision.operation === "reply" ? "回复未发送" : `${decision.operation} 未执行`}：${messageId} 不是飞书消息 ID；`
       + "rem_、redeliver_、interaction_ 等是 Larkin 内部记录，请使用原始 om_ 消息 ID");
   }
-  return null;
+  const target = store.resolveInboxMessageTarget(messageId);
+  return target ? feishuImTarget(target) : null;
 }
 
 type RecallLedgerEntry = {
@@ -693,41 +688,6 @@ function assertRecallSyntax(argv: readonly string[]): string {
   return messageId;
 }
 
-function lookupOwnedBotMessage(
-  messageId: string,
-  feishuAppId: string,
-  options: { label: string; ownershipLabel: string; refuseMessage: string },
-  env: Env,
-  io: LarkCliIo,
-  dependencies: LarkCliLauncherDependencies,
-): { target: FreshnessTarget; inboxTarget: string; message: FeishuImMessage } {
-  const result = callNative([
-    "im", "+messages-mget", "--message-ids", messageId, "--no-reactions", "--json", "--as", "bot",
-  ], env, io, dependencies);
-  if (result.error) throw new Error(`${options.label} message lookup failed: ${result.error.message}`);
-  if (result.status !== 0) throw new Error(`${options.label} message lookup exited ${result.status ?? "without status"}: ${result.stderr || "no details"}`);
-  let value: unknown;
-  try { value = JSON.parse(result.stdout || ""); } catch { throw new Error(`${options.label} message lookup returned non-JSON output`); }
-  const root = value as { ok?: unknown; identity?: unknown; data?: { messages?: unknown } } | null;
-  if (!root || root.ok !== true || !root.data) throw new Error(`${options.label} message lookup returned an unsuccessful payload`);
-  if (root.identity !== "bot") throw new Error(`${options.label} message lookup did not confirm Bot identity`);
-  if (!Array.isArray(root.data.messages)) throw new Error(`${options.label} message lookup omitted messages`);
-  const matches = root.data.messages.filter((row) => row && typeof row === "object" && !Array.isArray(row)
-    && (row as { message_id?: unknown }).message_id === messageId) as FeishuImMessage[];
-  if (matches.length !== 1) throw new Error(`无法唯一确认 ${messageId} 的原始消息；禁止旁路 ${options.ownershipLabel} ownership`);
-  const message = matches[0]!;
-  if (typeof message.chat_id !== "string" || !message.chat_id) {
-    throw new Error(`无法从官方 +messages-mget 确认 ${messageId} 的 chat；禁止旁路 ${options.ownershipLabel} freshness`);
-  }
-  if (!isOwnBotMessage(message, feishuAppId)) {
-    throw new Error(options.refuseMessage);
-  }
-  const inboxTarget = typeof message.thread_id === "string" && message.thread_id
-    ? `thread:${message.chat_id}:${message.thread_id}`
-    : `chat:${message.chat_id}`;
-  return { target: feishuImTarget(inboxTarget), inboxTarget, message };
-}
-
 function resolveOwnedRecallTarget(
   messageId: string,
   feishuAppId: string,
@@ -735,41 +695,31 @@ function resolveOwnedRecallTarget(
   io: LarkCliIo,
   dependencies: LarkCliLauncherDependencies,
 ): { target: FreshnessTarget; message: FeishuImMessage } {
-  return lookupOwnedBotMessage(messageId, feishuAppId, {
-    label: "recall",
-    ownershipLabel: "recall",
-    refuseMessage: "Runtime im messages delete 只能撤回当前 Runtime Bot 自己发出的消息；拒绝跨 Agent 或第三方消息",
-  }, env, io, dependencies);
-}
-
-/**
- * Verify that a card patch/update targets a message owned by this Runtime Bot before sending
- * `im messages patch`/`update` to Feishu. Hits local Bot-owned outbound anchors first to avoid
- * an extra lookup; otherwise verifies ownership via Feishu `+messages-mget` using the same
- * `isOwnBotMessage` check as `recall`.
- */
-function resolveOwnedCardTarget(
-  argv: readonly string[],
-  feishuAppId: string,
-  store: AgentStateStore,
-  env: Env,
-  io: LarkCliIo,
-  dependencies: LarkCliLauncherDependencies,
-): { target: FreshnessTarget; inboxTarget: string } {
-  const messageId = policyFlagValue(argv, "--message-id");
-  if (!messageId) throw new Error("card 写入缺少 --message-id");
-  if (!/^om_[A-Za-z0-9_-]+$/.test(messageId)) {
-    throw new Error(`card 未执行：${messageId} 不是飞书消息 ID；`
-      + "rem_、redeliver_、interaction_ 等是 Larkin 内部记录，请使用原始 om_ 消息 ID");
+  const result = callNative([
+    "im", "+messages-mget", "--message-ids", messageId, "--no-reactions", "--json", "--as", "bot",
+  ], env, io, dependencies);
+  if (result.error) throw new Error(`recall message lookup failed: ${result.error.message}`);
+  if (result.status !== 0) throw new Error(`recall message lookup exited ${result.status ?? "without status"}: ${result.stderr || "no details"}`);
+  let value: unknown;
+  try { value = JSON.parse(result.stdout || ""); } catch { throw new Error("recall message lookup returned non-JSON output"); }
+  const root = value as { ok?: unknown; identity?: unknown; data?: { messages?: unknown } } | null;
+  if (!root || root.ok !== true || !root.data) throw new Error("recall message lookup returned an unsuccessful payload");
+  if (root.identity !== "bot") throw new Error("recall message lookup did not confirm Bot identity");
+  if (!Array.isArray(root.data.messages)) throw new Error("recall message lookup omitted messages");
+  const matches = root.data.messages.filter((row) => row && typeof row === "object" && !Array.isArray(row)
+    && (row as { message_id?: unknown }).message_id === messageId) as FeishuImMessage[];
+  if (matches.length !== 1) throw new Error(`无法唯一确认 ${messageId} 的原始消息；禁止旁路 recall ownership`);
+  const message = matches[0]!;
+  if (typeof message.chat_id !== "string" || !message.chat_id) {
+    throw new Error(`无法从官方 +messages-mget 确认 ${messageId} 的 chat；禁止旁路 recall freshness`);
   }
-  const localOwned = store.resolveOwnedMessageTarget(messageId);
-  if (localOwned) return { target: feishuImTarget(localOwned), inboxTarget: localOwned };
-  const verified = lookupOwnedBotMessage(messageId, feishuAppId, {
-    label: "card patch",
-    ownershipLabel: "card patch",
-    refuseMessage: "Runtime im messages patch/update 只能修改当前 Runtime Bot 自己发出的消息；拒绝跨 Agent 或第三方消息",
-  }, env, io, dependencies);
-  return { target: verified.target, inboxTarget: verified.inboxTarget };
+  if (!isOwnBotMessage(message, feishuAppId)) {
+    throw new Error("Runtime im messages delete 只能撤回当前 Runtime Bot 自己发出的消息；拒绝跨 Agent 或第三方消息");
+  }
+  const target = typeof message.thread_id === "string" && message.thread_id
+    ? feishuImTarget(`thread:${message.chat_id}:${message.thread_id}`)
+    : feishuImTarget(`chat:${message.chat_id}`);
+  return { target, message };
 }
 
 function resolveUrgentAppTarget(
@@ -1326,16 +1276,10 @@ export function runLarkCli(
     const urgent = decision.operation === "urgent-app"
       ? resolveUrgentAppTarget(effectiveArgv, privateEnv, io, nativeDependencies)
       : null;
-    const cardTarget = decision.operation === "card"
-      ? resolveOwnedCardTarget(effectiveArgv, agent.feishuAppId, store, privateEnv, io, nativeDependencies)
-      : null;
-    const boundTarget = recall?.target ?? urgent?.target ?? cardTarget?.target ?? guardedTarget(decision, effectiveArgv, store);
-    const generation = freshnessGeneration(privateEnv);
-    if (!boundTarget) {
-      return runUnboundReply(decision, effectiveArgv, privateEnv, io, nativeDependencies);
-    }
-    const target = boundTarget;
+    const target = recall?.target ?? urgent?.target ?? guardedTarget(decision, effectiveArgv, store);
+    if (!target) return runUnboundWrite(decision, effectiveArgv, privateEnv, io, nativeDependencies);
     const targetKey = serializeFeishuImTarget(target);
+    const generation = freshnessGeneration(privateEnv);
     const seen = store.readFreshnessCursor<FeishuImCursor>(targetKey, generation);
     if (decision.operation === "recall") {
       const claim = claimRecall(store, recallMessageId!, targetKey);
@@ -1406,18 +1350,11 @@ export function runLarkCli(
       }
       io.stderr(`lark-cli: reminder delivery audit failed: ${error instanceof Error ? error.message : String(error)}\n`);
     }
-    // Record the target and Bot ownership of messages this Agent sent (or verified-owned cards it
-    // patched) so subsequent `im messages patch` calls skip redundant ownership lookups and keep
-    // their freshness notice and reminder anchors.
+    // Remember where this Agent's own messages live so a later card update or reply keeps its
+    // freshness notice and reminder audit.
     if (committedWrite && writeMessage && (decision.operation === "send" || decision.operation === "reply")) {
-      try { store.bindInboxDeliveryAnchor(writeMessage.message_id, deliveryTarget, { owned: true }); }
+      try { store.bindInboxDeliveryAnchor(writeMessage.message_id, deliveryTarget); }
       catch (error) { io.stderr(`lark-cli: sent message anchor failed: ${error instanceof Error ? error.message : String(error)}\n`); }
-    } else if (committedWrite && decision.operation === "card" && cardTarget) {
-      const cardMessageId = policyFlagValue(effectiveArgv, "--message-id");
-      if (cardMessageId && !store.resolveOwnedMessageTarget(cardMessageId)) {
-        try { store.bindInboxDeliveryAnchor(cardMessageId, cardTarget.inboxTarget, { owned: true }); }
-        catch (error) { io.stderr(`lark-cli: patched card anchor failed: ${error instanceof Error ? error.message : String(error)}\n`); }
-      }
     }
     const duplicate = memo.duplicate;
     const code = duplicate ? emitDuplicatedWrite(write, io, { target: targetKey }) : emitNativeResult(write, io);
@@ -1430,13 +1367,13 @@ export function runLarkCli(
 }
 
 /**
- * A reply to an om_ message Larkin has no target for: run the official command as the bot and
- * return Feishu's result unchanged. With no known chat/thread there is no freshness cursor to
- * compare, no reminder target to audit, and no anchor to record, so those steps are skipped.
- * Replies keep a provider idempotency key derived from the message and the command, so a retry
- * is deduplicated by Feishu.
+ * A reply or card update on an om_ message Larkin has no target for: run the official command as
+ * the bot and return Feishu's result unchanged. With no known chat/thread there is no freshness
+ * cursor to compare, no reminder target to audit, and no anchor to record, so those steps are
+ * skipped. Replies keep a provider idempotency key derived from the message and the command, so a
+ * retry is deduplicated by Feishu.
  */
-function runUnboundReply(
+function runUnboundWrite(
   decision: Extract<LarkCliCommandDecision, { kind: "guarded" }>,
   argv: readonly string[],
   env: Env,

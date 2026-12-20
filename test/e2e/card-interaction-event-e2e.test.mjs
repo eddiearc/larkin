@@ -170,12 +170,6 @@ test("a card.action.trigger on an Agent-drawn card reaches its Inbox as the lark
     const calls = [];
     const spawn = (_command, args) => {
       calls.push(args);
-      if (args.includes("+messages-mget")) {
-        return { status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
-          stdout: `${JSON.stringify({ ok: true, identity: "bot", data: {
-            messages: [{ message_id: CARD, chat_id: CHAT, sender: { sender_type: "app", id: AGENT_ID } }],
-          } })}\n` };
-      }
       return { status: 0, signal: null, output: [], pid: 1, error: undefined, stderr: "",
         stdout: `${JSON.stringify({ ok: true, identity: "bot", data: { messages: [] } })}\n` };
     };

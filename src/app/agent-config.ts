@@ -24,6 +24,7 @@ import * as larkinConfig from "../platform/config.js";
 import { managedOfficialLarkCli } from "./agent-lark-cli-workspace.js";
 import { RUNTIME_OPTIONS, fromUserRuntime, isUserRuntime, toUserRuntime } from "../runtime/user-runtime.js";
 import { resolveRuntimeExecutable, runtimeCommandFor, runtimeInstallNextAction } from "../runtime/runtime-readiness.js";
+import { listOrcaBotChats } from "../runtime/orca-runtime.js";
 
 interface RuntimeModel {
   id: string;
@@ -148,7 +149,7 @@ if (!kind || !["agents", "model", "runtime", "effort", "chats", "config"].includ
 
 const allowedValueFlags: Record<string, ReadonlySet<string>> = {
   agents: new Set(), model: new Set(["--agent"]), runtime: new Set(["--agent", "--model"]),
-  effort: new Set(["--agent"]), chats: new Set(["--agent"]), config: new Set(["--agent", "--chat", "--interval"]),
+  effort: new Set(["--agent"]), chats: new Set(["--agent"]), config: new Set(["--agent", "--chat", "--interval", "--orca-chat"]),
 };
 const allowedBooleanFlags: Record<string, ReadonlySet<string>> = {
   agents: new Set(["--json"]), model: new Set(), runtime: new Set(), effort: new Set(), chats: new Set(), config: new Set(["--json"]),
@@ -178,6 +179,7 @@ const flagModel = parsedValues.get("--model");
 const flagChat = parsedValues.get("--chat");
 const flagInterval = parsedValues.get("--interval");
 const flagJson = parsedBooleans.has("--json");
+const flagOrcaChat = parsedValues.get("--orca-chat");
 const value = positionals[0];
 
 function assertOnlyFlags(valueFlags: readonly string[], booleanFlags: readonly string[] = []): void {
@@ -228,8 +230,11 @@ if (kind === "agents") {
   } else if (operation === "apply") {
     assertOnlyFlags(["--agent"]);
     if (positionals.length !== 1) die("用法: larkin config apply [--agent <App ID>]");
+  } else if (operation === "orca" && scope === "bot") {
+    assertOnlyFlags(["--agent", "--orca-chat"]);
+    if (positionals.length !== 3) die("用法: larkin config orca bot <Orca bot 名> [--orca-chat <对话 id>] [--agent <App ID>]");
   } else {
-    die("config 只支持 show/mention/inbox-audit/apply；运行 larkin config --help");
+    die("config 只支持 show/mention/inbox-audit/apply/orca；运行 larkin config --help");
   }
 }
 
@@ -447,7 +452,26 @@ if (kind === "config") {
     } catch (error) { die(`配置已保存但未应用：${error instanceof Error ? error.message : String(error)}`); }
     process.exit(0);
   }
-  die("config 只支持 show/mention/inbox-audit/apply");
+  if (operation === "orca") {
+    // Binds the bot (whose SOUL.md holds the standing prompt) and the chat Larkin drives; `config show` displays it.
+    if (runtimeAgentId) die("Orca bot 绑定只能由用户在终端修改，Agent 不能自己改");
+    const agentId = requireTarget();
+    const bot = first as string;
+    const executable = resolveRuntimeExecutable(runtimeCommandFor("orca", process.env), process.env);
+    if (!executable) die(`orca is not installed；${runtimeInstallNextAction("orca")}`);
+    let chats: Awaited<ReturnType<typeof listOrcaBotChats>> = [];
+    try { chats = await listOrcaBotChats({ command: executable as string, env: process.env, bot }); }
+    catch (error) { die(`无法读取 Orca bot ${bot} 的对话（确认 bot 名与 orca bot list 一致、Orca 已打开）：${error instanceof Error ? error.message : String(error)}`); }
+    const wanted = flagOrcaChat?.replace(/^orca_session_id:/, "");
+    const chat = chats.find((candidate) => !candidate.closed && (wanted ? candidate.id === wanted : candidate.home));
+    if (!chat) die(wanted ? `bot ${bot} 没有打开的对话 ${wanted}；用 orca bot chats --bot "${bot}" 查看` : `bot ${bot} 没有打开的 Home 对话；用 --orca-chat <id> 指定`);
+    try {
+      const result = larkinConfig.mutateConfig(process.env, { kind: "set-agent-orca", agentId, bot, chat: chat!.id }, { kind: "user" });
+      say(JSON.stringify({ ok: true, agentId, bot, chat: chat!.id, revision: result.revision, applyState: result.applyState }, null, 2));
+    } catch (error) { die(error instanceof Error ? error.message : String(error)); }
+    process.exit(0);
+  }
+  die("config 只支持 show/mention/inbox-audit/apply/orca");
 }
 let key = flagAgent;
 if (!key && runtimeAgentId) key = runtimeAgentId;

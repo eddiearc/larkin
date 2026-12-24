@@ -183,6 +183,11 @@ button:disabled, select:disabled, input:disabled { cursor: not-allowed; opacity:
 .fast-mode-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 14px; }
 .fast-mode-row strong { font-size: 13px; }
 .fast-mode-row .field-help { margin: 2px 0 0; }
+.orca-panel { display: grid; gap: 10px; margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--line); }
+.orca-status-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.orca-status-row .field-help { margin: 0; }
+.orca-bot-settings { display: grid; gap: 10px; }
+.orca-bot-settings .field-help { margin: 0; }
 .audit-switch input:disabled + span { opacity: .55; }
 .audit-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .form-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 16px; }

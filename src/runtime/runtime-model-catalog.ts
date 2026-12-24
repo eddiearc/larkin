@@ -51,4 +51,6 @@ export const CURRENT_RUNTIME_MODELS: RuntimeModels = {
   pi: [...PI_AUTHORED_MODELS],
   cursor: [{ id: "default", label: "default", verified: "dynamic" }],
   antigravity: [{ id: "default", label: "default", verified: "dynamic" }],
+  // Orca bots pick their own agent and model in Orca; Larkin only wakes them.
+  orca: [{ id: "default", label: "default (Orca bot setting)", verified: "dynamic" }],
 };

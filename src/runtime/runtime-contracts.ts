@@ -1,4 +1,4 @@
-export type RuntimeId = "codex" | "claude" | "pi" | "cursor" | "antigravity" | "orca";
+export type RuntimeId = "codex" | "claude" | "pi" | "cursor" | "antigravity" | "orca" | "acp";
 
 export type RuntimeInputKind =
   | "initial"

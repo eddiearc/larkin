@@ -49,7 +49,7 @@ export function configuredProviderId(model: unknown): string | null {
 }
 
 function persistedRuntime(value: unknown): RuntimeReadiness["runtime"] | null {
-  return value === "pi" || value === "codex" || value === "claude" || value === "cursor" || value === "antigravity" || value === "orca" ? value : null;
+  return value === "pi" || value === "codex" || value === "claude" || value === "cursor" || value === "antigravity" || value === "orca" || value === "acp" ? value : null;
 }
 
 export function parsePersistedAuthFailure(state: unknown): PersistedAuthFailure | null {
@@ -105,6 +105,7 @@ export function runtimeInstallNextAction(runtime: RuntimeReadiness["runtime"]): 
   if (runtime === "cursor") return "Install the Cursor CLI and ensure `cursor-agent` is on PATH, or set LARKIN_CURSOR_COMMAND.";
   if (runtime === "antigravity") return "Install Antigravity CLI and ensure `agy` is on PATH, or set LARKIN_ANTIGRAVITY_COMMAND.";
   if (runtime === "orca") return "Install Orca and ensure `orca` is on PATH, or set LARKIN_ORCA_COMMAND.";
+  if (runtime === "acp") return "Run `larkin config acp set <command> [args...] --agent <App ID>` (or set LARKIN_ACP_COMMAND) to configure an ACP agent command.";
   return "Install Claude Code and ensure `claude` is on PATH, or set LARKIN_CLAUDE_COMMAND.";
 }
 
@@ -114,6 +115,7 @@ export function runtimeLoginNextAction(runtime: RuntimeReadiness["runtime"]): st
   if (runtime === "cursor") return "Run `cursor-agent login`, then retry.";
   if (runtime === "antigravity") return "Run `agy` (or `agy acp --login`) to sign in, then retry.";
   if (runtime === "orca") return "Open Orca (`orca open`) so its runtime is reachable, then retry.";
+  if (runtime === "acp") return "Complete authentication for your configured ACP agent command, then retry.";
   return "Run `claude login`, then retry.";
 }
 
@@ -198,7 +200,7 @@ export function classifyRuntimePrerequisite(runtime: RuntimeReadiness["runtime"]
         : `Upgrade ${runtime}, then retry.`,
     };
   }
-  if (/protocol (?:version )?(?:mismatch|unsupported|incompatible)|unsupported (?:rpc|protocol|schema)|schema (?:mismatch|incompatible)|requires (?:a )?newer version/i.test(reason)) {
+  if (/protocol (?:version )?(?:mismatch|unsupported|incompatible)|协议版本不兼容|unsupported (?:rpc|protocol|schema)|schema (?:mismatch|incompatible)|requires (?:a )?newer version/i.test(reason)) {
     return {
       runtime, state: "incompatible", ...(executable ? { executable } : {}), reason,
       nextAction: runtime === "pi"
@@ -234,6 +236,8 @@ const RUNTIME_COMMANDS: Record<RuntimeId, { variable: string; fallback: string }
   cursor: { variable: "LARKIN_CURSOR_COMMAND", fallback: "cursor-agent" },
   antigravity: { variable: "LARKIN_ANTIGRAVITY_COMMAND", fallback: "agy" },
   orca: { variable: "LARKIN_ORCA_COMMAND", fallback: "orca" },
+  // Generic ACP never executes an implicit default binary; users must configure it explicitly.
+  acp: { variable: "LARKIN_ACP_COMMAND", fallback: "" },
 };
 
 export function runtimeCommandFor(runtime: RuntimeId, env: NodeJS.ProcessEnv = process.env): string {
@@ -254,6 +258,16 @@ function executableVersion(executable: string, env: NodeJS.ProcessEnv, commandAr
 /** Resolve and handshake through each runtime's structured native control protocol. */
 export async function probeNativeRuntimeReadiness(options: ProbeNativeRuntimeReadinessOptions): Promise<RuntimeReadiness> {
   const env = { ...process.env, ...options.env };
+  if (options.runtime === "acp") {
+    const { probeAcpRuntime } = await import("./acp-runtime.js");
+    return await probeAcpRuntime({
+      agentId: options.agentId,
+      cwd: options.cwd,
+      env,
+      ...(options.command ? { command: options.command } : {}),
+      ...(options.commandArgs ? { args: options.commandArgs } : {}),
+    });
+  }
   if (options.runtime === "pi") delete env.PI_CODING_AGENT_DIR;
   const command = selectedCommand(options);
   const executable = resolveRuntimeExecutable(command, env);

@@ -7,6 +7,7 @@ import { requestAgentUpsert } from "../app/local-control.js";
 import { discoverClaudeModelCatalog, type DiscoverClaudeCatalogOptions } from "../runtime/claude-model-catalog.js";
 import { discoverCursorModelCatalog } from "../runtime/cursor-model-catalog.js";
 import { discoverAntigravityModelCatalog } from "../runtime/antigravity-model-catalog.js";
+import { assertValidAcpArgs, assertValidAcpCommand, discoverAcpModelCatalog } from "../runtime/acp-runtime.js";
 import { discoverCodexModelCatalog, type DiscoverCodexCatalogOptions } from "../runtime/codex-model-catalog.js";
 import { discoverPiModelCatalog, type DiscoverPiCatalogOptions } from "../runtime/pi-model-catalog.js";
 import { managedOfficialLarkCli } from "../app/agent-lark-cli-workspace.js";
@@ -353,6 +354,42 @@ export function createCursorModelDirectoryResolver(options: {
 }
 
 export type AntigravityModelDirectoryResolver = { resolve(input: { agentId: string; cwd: string; env: Env }): Promise<Array<Record<string, unknown> & { id: string; label: string }>> };
+export type AcpModelDirectoryResolver = {
+  resolve(input: { agentId: string; cwd: string; command?: string; args?: readonly string[]; env: Env }): Promise<Array<Record<string, unknown> & { id: string; label: string }>>;
+};
+
+export function createAcpModelDirectoryResolver(options: {
+  discover?: typeof discoverAcpModelCatalog;
+  now?: () => number;
+  ttlMs?: number;
+} = {}): AcpModelDirectoryResolver {
+  const discover = options.discover ?? discoverAcpModelCatalog;
+  const now = options.now ?? Date.now;
+  const ttlMs = options.ttlMs ?? 5 * 60_000;
+  const cache = new Map<string, { expiresAt: number; value: Array<Record<string, unknown> & { id: string; label: string }> }>();
+  return {
+    async resolve(input) {
+      const command = input.command?.trim() || input.env.LARKIN_ACP_COMMAND?.trim() || "";
+      const args = input.args ?? [];
+      if (!command) return [{ id: "default", label: "default" }];
+      const key = [input.agentId, input.cwd, command, ...args].join("\u0000");
+      pruneCache(cache, (entry) => now() >= entry.expiresAt, 64);
+      const cached = cache.get(key);
+      if (cached && now() < cached.expiresAt) return cached.value;
+      const catalog = await discover({ cwd: input.cwd, command, args, env: input.env });
+      const value = [
+        { id: "default", label: catalog.effectiveModel && catalog.effectiveModel !== "default" ? `default: ${catalog.effectiveModel}` : "default" },
+        ...catalog.models.map(({ id, label, supportedReasoningEfforts, defaultReasoningEffort }) => ({
+          id, label,
+          ...(supportedReasoningEfforts ? { supportedReasoningEfforts } : {}),
+          ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+        })),
+      ];
+      cache.set(key, { expiresAt: now() + ttlMs, value });
+      return value;
+    },
+  };
+}
 
 export function createAntigravityModelDirectoryResolver(options: {
   discover?: typeof discoverAntigravityModelCatalog;
@@ -723,6 +760,7 @@ export function createDashboardConfigController({
   piModelDirectoryResolver = createPiModelDirectoryResolver(),
   cursorModelDirectoryResolver = createCursorModelDirectoryResolver(),
   antigravityModelDirectoryResolver = createAntigravityModelDirectoryResolver(),
+  acpModelDirectoryResolver = createAcpModelDirectoryResolver(),
   orcaDirectoryResolver = createOrcaDirectoryResolver(),
   probeRuntimeReadiness = probeNativeRuntimeReadiness,
 }: {
@@ -733,6 +771,7 @@ export function createDashboardConfigController({
   claudeModelDirectoryResolver?: ClaudeModelDirectoryResolver;
   cursorModelDirectoryResolver?: CursorModelDirectoryResolver;
   antigravityModelDirectoryResolver?: AntigravityModelDirectoryResolver;
+  acpModelDirectoryResolver?: AcpModelDirectoryResolver;
   codexModelDirectoryResolver?: CodexModelDirectoryResolver;
   piModelDirectoryResolver?: PiModelDirectoryResolver;
   orcaDirectoryResolver?: OrcaDirectoryResolver;
@@ -759,6 +798,14 @@ export function createDashboardConfigController({
     if (runtime === "claude") return await claudeModelDirectoryResolver.resolve({ agentId, cwd: agent.workspaceDir, env });
     if (runtime === "cursor") return await cursorModelDirectoryResolver.resolve({ agentId, cwd: agent.workspaceDir, env });
     if (runtime === "antigravity") return await antigravityModelDirectoryResolver.resolve({ agentId, cwd: agent.workspaceDir, env });
+    if (runtime === "acp") {
+      return await acpModelDirectoryResolver.resolve({
+        agentId,
+        cwd: agent.workspaceDir,
+        ...(agent.acp ? { command: agent.acp.command, args: agent.acp.args } : {}),
+        env,
+      });
+    }
     const authored = loadRuntimeModels()[runtime];
     if (!authored) throw new Error("unknown runtime");
     return authored;
@@ -886,6 +933,16 @@ export function createDashboardConfigController({
         }
         return true;
       }
+      if (requestUrl.pathname === "/api/models/acp" && req.method === "GET") {
+        try {
+          assertPrivateReadRequest(req, csrfCapability);
+          const agentId = requestUrl.searchParams.get("agent") || "";
+          json(res, 200, { models: await resolveModelDirectory("acp", agentId) });
+        } catch (error) {
+          sendError(res, error, "读取 ACP 模型列表失败");
+        }
+        return true;
+      }
       if (requestUrl.pathname === "/api/orca/bots" && req.method === "GET") {
         try {
           assertPrivateReadRequest(req, csrfCapability);
@@ -953,6 +1010,25 @@ export function createDashboardConfigController({
               applyState: result.applyState,
               changedScope: result.changedScope,
               orca: { bot, chat: resolvedChat.id },
+            });
+            return true;
+          }
+          if (body.operation === "set-agent-acp") {
+            const allowed = new Set(["operation", "agentId", "command", "args"]);
+            if (Object.keys(body).some((key) => !allowed.has(key))) throw new Error("unsupported operation");
+            const agentId = String(body.agentId || "");
+            const { config } = loadConfig(env);
+            if (!config.agents[agentId]) throw new Error("unknown agent");
+            const command = assertValidAcpCommand(body.command);
+            const args = assertValidAcpArgs(body.args);
+            const result = mutateConfig(env, { kind: "set-agent-acp", agentId, command, args }, { kind: "user" });
+            json(res, 200, {
+              ok: true,
+              revision: result.revision,
+              persisted: true,
+              applyState: result.applyState,
+              changedScope: result.changedScope,
+              acp: { command, args },
             });
             return true;
           }

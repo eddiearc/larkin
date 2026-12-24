@@ -53,4 +53,6 @@ export const CURRENT_RUNTIME_MODELS: RuntimeModels = {
   antigravity: [{ id: "default", label: "default", verified: "dynamic" }],
   // Orca bots pick their own agent and model in Orca; Larkin only wakes them.
   orca: [{ id: "default", label: "default (Orca bot setting)", verified: "dynamic" }],
+  // Generic ACP servers advertise their own models via session/new; default always stays valid.
+  acp: [{ id: "default", label: "default", verified: "dynamic" }],
 };

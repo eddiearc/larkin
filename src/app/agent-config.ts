@@ -24,6 +24,7 @@ import * as larkinConfig from "../platform/config.js";
 import { managedOfficialLarkCli } from "./agent-lark-cli-workspace.js";
 import { RUNTIME_OPTIONS, fromUserRuntime, isUserRuntime, toUserRuntime } from "../runtime/user-runtime.js";
 import { resolveRuntimeExecutable, runtimeCommandFor, runtimeInstallNextAction } from "../runtime/runtime-readiness.js";
+import { assertValidAcpArgs, assertValidAcpCommand, discoverAcpModelCatalog } from "../runtime/acp-runtime.js";
 import { listOrcaBotChats } from "../runtime/orca-runtime.js";
 
 interface RuntimeModel {
@@ -157,8 +158,11 @@ const allowedBooleanFlags: Record<string, ReadonlySet<string>> = {
 const parsedValues = new Map<string, string>();
 const parsedBooleans = new Set<string>();
 const positionals: string[] = [];
+let passthroughMode = false;
 for (let index = 0; index < rest.length; index += 1) {
   const argument = rest[index];
+  if (passthroughMode) { positionals.push(argument); continue; }
+  if (argument === "--") { passthroughMode = true; continue; }
   if (!argument.startsWith("-")) { positionals.push(argument); continue; }
   const equals = argument.indexOf("=");
   const flag = equals >= 0 ? argument.slice(0, equals) : argument;
@@ -233,8 +237,11 @@ if (kind === "agents") {
   } else if (operation === "orca" && scope === "bot") {
     assertOnlyFlags(["--agent", "--orca-chat"]);
     if (positionals.length !== 3) die("用法: larkin config orca bot <Orca bot 名> [--orca-chat <对话 id>] [--agent <App ID>]");
+  } else if (operation === "acp" && scope === "set") {
+    assertOnlyFlags(["--agent"]);
+    if (positionals.length < 3) die("用法: larkin config acp set <command> [--] [args...] [--agent <App ID>]");
   } else {
-    die("config 只支持 show/mention/inbox-audit/apply/orca；运行 larkin config --help");
+    die("config 只支持 show/mention/inbox-audit/apply/orca/acp；运行 larkin config --help");
   }
 }
 
@@ -471,7 +478,25 @@ if (kind === "config") {
     } catch (error) { die(error instanceof Error ? error.message : String(error)); }
     process.exit(0);
   }
-  die("config 只支持 show/mention/inbox-audit/apply/orca");
+  if (operation === "acp") {
+    if (runtimeAgentId) die("ACP Agent 命令只能由用户在终端或 dashboard 修改，Agent 不能自己改");
+    const agentId = requireTarget();
+    let command = "";
+    let args: string[] = [];
+    try {
+      command = assertValidAcpCommand(first);
+      args = assertValidAcpArgs(positionals.slice(3));
+    } catch (error) { die(error instanceof Error ? error.message : String(error)); }
+    if (!resolveRuntimeExecutable(command, process.env)) {
+      die(`找不到 ACP 可执行文件：${command}；请确认命令已安装并在 PATH 中，或填写绝对路径`);
+    }
+    try {
+      const result = larkinConfig.mutateConfig(process.env, { kind: "set-agent-acp", agentId, command, args }, { kind: "user" });
+      say(JSON.stringify({ ok: true, agentId, acp: { command, args }, revision: result.revision, applyState: result.applyState }, null, 2));
+    } catch (error) { die(error instanceof Error ? error.message : String(error)); }
+    process.exit(0);
+  }
+  die("config 只支持 show/mention/inbox-audit/apply/orca/acp");
 }
 let key = flagAgent;
 if (!key && runtimeAgentId) key = runtimeAgentId;
@@ -496,7 +521,14 @@ if (kind === "runtime" && value) {
     console.error(`✗ 未知 runtime：${value}。合法值: ${RUNTIME_OPTIONS.join(", ")}`);
     process.exit(1);
   }
-  if (!resolveRuntimeExecutable(runtimeCommandFor(value, process.env), process.env)) {
+  const acpConfigured = value === "acp" ? (agent.acp as { command?: string } | undefined)?.command : undefined;
+  const runtimeExecutable = value === "acp"
+    ? (acpConfigured || runtimeCommandFor("acp", process.env))
+    : runtimeCommandFor(value, process.env);
+  if (value === "acp" && !acpConfigured) {
+    die(`acp runtime 需要先配置 ACP Agent 命令：larkin config acp set <command> [args...] --agent ${selectedKey}`);
+  }
+  if (!resolveRuntimeExecutable(runtimeExecutable, process.env)) {
     die(`${value} is not installed；${runtimeInstallNextAction(value)}`);
   }
 }
@@ -537,6 +569,30 @@ if ((["model", "effort"].includes(kind || "") && agent.runtime === "antigravity"
     ];
   } catch (error) {
     die(`Antigravity 模型目录加载失败：${error instanceof Error ? error.message : String(error)}。请确认已安装并登录 agy。`);
+  }
+}
+if ((["model", "effort"].includes(kind || "") && agent.runtime === "acp") || (kind === "runtime" && value === "acp")) {
+  const acpBinding = agent.acp as { command?: string; args?: string[] } | undefined;
+  const acpCommand = acpBinding?.command || process.env.LARKIN_ACP_COMMAND?.trim() || "";
+  if (acpCommand) {
+    try {
+      const discovered = await discoverAcpModelCatalog({
+        cwd: String(agent.workspaceDir),
+        command: acpCommand,
+        args: acpBinding?.args ?? [],
+        env: process.env,
+      });
+      catalog.acp = [
+        { id: "default", label: discovered.effectiveModel && discovered.effectiveModel !== "default" ? `default: ${discovered.effectiveModel}` : "default" },
+        ...discovered.models.map(({ id, label, supportedReasoningEfforts, defaultReasoningEffort }) => ({
+          id, label,
+          ...(supportedReasoningEfforts ? { supportedReasoningEfforts } : {}),
+          ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+        })),
+      ];
+    } catch (error) {
+      die(`ACP 模型目录加载失败：${error instanceof Error ? error.message : String(error)}。请确认已正确配置 ACP Agent 命令。`);
+    }
   }
 }
 let piCatalog: PiModelCatalog | null = null;

@@ -18,7 +18,16 @@ import type {
   UpstreamProviderError,
 } from "./runtime-contracts.js";
 import { isPiThinkingLevel } from "./pi-model-catalog.js";
+import {
+  ACP_CAPABILITIES,
+  createAcpRuntimeAdapter,
+  cursorStandingPromptRule,
+  resolveAntigravityModelId,
+  type AcpRuntimeDependencies,
+} from "./acp-runtime.js";
 import { createOrcaRuntimeAdapter, ORCA_CAPABILITIES, type OrcaRuntimeDependencies } from "./orca-runtime.js";
+
+export { cursorStandingPromptRule, resolveAntigravityModelId };
 import { PiRpcClient, type PiRpcClientOptions } from "./pi-rpc-client.js";
 import { traceProcessBoundary } from "../platform/process-boundary-trace.js";
 import { loadTelemetryConfig } from "../platform/telemetry-config.js";
@@ -116,6 +125,10 @@ export interface NativeRuntimeAdapterDependencies {
   claudeCommand?: string;
   cursorCommand?: string;
   antigravityCommand?: string;
+  acpCommand?: string;
+  acpArgs?: readonly string[];
+  /** Custom dependency overrides for ACP-backed runtimes (`antigravity`, `cursor`, `acp`). */
+  acp?: AcpRuntimeDependencies;
   /** Orca has no child process; its adapter takes its own dependency set. */
   orca?: OrcaRuntimeDependencies;
   writeFile?: typeof fs.writeFileSync;
@@ -779,321 +792,6 @@ class ClaudeSession extends EventSession {
   }
 }
 
-type AcpPending =
-  | { kind: "initialize" | "session/new" | "session/resume" | "session/load" }
-  | { kind: "session/set_model"; sessionId: string; modelId: string; liveUpdate?: boolean }
-  | { kind: "prompt"; inputId: string };
-
-interface AcpSessionOptions {
-  readonly runtime: "cursor" | "antigravity";
-  readonly label: string;
-  readonly resolveModelId?: (settings: RuntimeTurnSettings) => string | undefined;
-  readonly sessionMeta?: (standingPrompt: string) => Record<string, unknown> | undefined;
-}
-
-function acpToolInput(update: Record<string, any>): string {
-  const raw = update.rawInput ?? update.args;
-  if (typeof raw?.CommandLine === "string") return raw.CommandLine;
-  if (typeof raw?.command === "string") return raw.command;
-  if (raw && typeof raw === "object" && Object.keys(raw).length) return toolInputText(raw);
-  return typeof update.title === "string" ? update.title : "";
-}
-
-export function resolveAntigravityModelId(model: string | undefined, reasoningEffort: string | null | undefined): string | undefined {
-  const pinned = configuredModel(model);
-  if (!pinned) return undefined;
-  const effort = reasoningEffort?.trim() || undefined;
-  return effort && /-(?:low|medium|high|xhigh|max)$/.test(pinned)
-    ? pinned.replace(/-(?:low|medium|high|xhigh|max)$/, `-${effort}`)
-    : pinned;
-}
-
-class AcpSession extends EventSession {
-  private requestId = 0;
-  private currentSessionId: string | null = null;
-  private effectiveModelValue: string | null = null;
-  private resumeSupported = false;
-  private loadSupported = false;
-  private inTurn = false;
-  private latestPrompt: number | null = null;
-  private readonly superseded = new Set<number>();
-  private readonly completedTools = new Set<string>();
-  private text = "";
-  private thought = "";
-  private contextUsage: { tokens: number; contextWindow: number } | null = null;
-  private settings: RuntimeTurnSettings;
-  private readonly pending = new Map<number, AcpPending>();
-
-  constructor(
-    private readonly process: ProcessLike,
-    private readonly config: RuntimeSessionCreate,
-    private readonly options: AcpSessionOptions,
-  ) {
-    super();
-    this.settings = { model: config.model, reasoningEffort: config.reasoningEffort, fastMode: config.fastMode };
-    attachLines(process.stdout, (message) => this.onMessage(message));
-    process.once("exit", (code, signal) => this.emit({ type: "closed", code, signal }));
-    process.once("error", (error) => this.emit({ type: "error", message: `${this.options.label} process failed: ${error.message}` }));
-    this.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } },
-      { kind: "initialize" });
-  }
-
-  get sessionId(): string | null { return this.currentSessionId; }
-  get effectiveModel(): string | null { return this.effectiveModelValue; }
-
-  prompt(input: RuntimeInput): Promise<RuntimeInputResult> { return this.send(input); }
-
-  busyInput(input: RuntimeInput): Promise<RuntimeInputResult> { return this.send(input); }
-
-  updateSettings(next: RuntimeTurnSettings): boolean {
-    if (!this.options.resolveModelId || !this.currentSessionId) return false;
-    const nextModel = this.options.resolveModelId(next);
-    if (!nextModel) return false;
-    this.settings = next;
-    if (nextModel !== this.effectiveModelValue) {
-      this.effectiveModelValue = nextModel;
-      this.request("session/set_model", { sessionId: this.currentSessionId, modelId: nextModel },
-        { kind: "session/set_model", sessionId: this.currentSessionId, modelId: nextModel, liveUpdate: true });
-    }
-    return true;
-  }
-
-  async getContextUsage(): Promise<{ tokens: number; contextWindow: number } | null> {
-    return this.contextUsage;
-  }
-
-  async cancel(_reason: string): Promise<void> {
-    if (this.currentSessionId) void writeLine(this.process.stdin, { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.currentSessionId } }, "cancel");
-  }
-
-  async close(_reason: string): Promise<void> { this.process.stdin?.end?.(); terminateChildProcess(this.process); }
-
-  private async send(input: RuntimeInput): Promise<RuntimeInputResult> {
-    if (!this.currentSessionId) return { status: "deferred", inputId: input.inputId, reason: `${this.options.label} session is not initialized` };
-    const started = !this.inTurn;
-    if (started) {
-      this.inTurn = true;
-      this.completedTools.clear();
-      this.emit({ type: "turn-start" });
-    }
-    const id = ++this.requestId;
-    const previous = this.latestPrompt;
-    this.pending.set(id, { kind: "prompt", inputId: input.inputId });
-    this.latestPrompt = id;
-    if (previous !== null) {
-      this.superseded.add(previous);
-      this.flush();
-    }
-    const result = await writeLine(this.process.stdin, { jsonrpc: "2.0", id, method: "session/prompt",
-      params: { sessionId: this.currentSessionId, prompt: textInput(input) } }, input.inputId);
-    if (result.status !== "accepted") {
-      this.pending.delete(id);
-      if (previous !== null) this.superseded.delete(previous);
-      if (this.latestPrompt === id) this.latestPrompt = previous;
-      if (started) {
-        this.inTurn = false;
-        this.emit({ type: "turn-end", sessionId: this.currentSessionId });
-      }
-    }
-    return result;
-  }
-
-  private request(method: string, params: unknown, pending: AcpPending): number {
-    const id = ++this.requestId;
-    this.pending.set(id, pending);
-    void writeLine(this.process.stdin, { jsonrpc: "2.0", id, method, params }, `request:${id}`);
-    return id;
-  }
-
-  private reply(id: unknown, payload: { result: unknown } | { error: { code: number; message: string } }): void {
-    void writeLine(this.process.stdin, { jsonrpc: "2.0", id, ...payload }, `reply:${String(id)}`);
-  }
-
-  private sessionMetaParams(): Record<string, unknown> {
-    const meta = this.options.sessionMeta?.(this.config.standingPrompt.content);
-    return meta ? { _meta: meta } : {};
-  }
-
-  private onMessage(message: Record<string, any>): void {
-    if (message.id != null && typeof message.method === "string") return this.onClientRequest(message);
-    if (message.id != null && this.pending.has(Number(message.id))) return this.onResponse(Number(message.id), message);
-    if (message.method === "session/update") this.onUpdate(message.params ?? {});
-  }
-
-  private onClientRequest(message: Record<string, any>): void {
-    if (message.method !== "session/request_permission") {
-      this.reply(message.id, { error: { code: -32601, message: `Unsupported ACP client request: ${message.method}` } });
-      return;
-    }
-    const options: Array<{ optionId?: string; kind?: string }> = Array.isArray(message.params?.options) ? message.params.options : [];
-    const chosen = options.find((option) => option.kind === "allow_always") ?? options.find((option) => option.kind === "allow_once");
-    this.reply(message.id, { result: { outcome: chosen?.optionId ? { outcome: "selected", optionId: chosen.optionId } : { outcome: "cancelled" } } });
-  }
-
-  private onResponse(id: number, message: Record<string, any>): void {
-    const pending = this.pending.get(id)!;
-    this.pending.delete(id);
-    const error = message.error ? String(message.error.message || `${pending.kind} failed`) : null;
-    if (pending.kind === "initialize") {
-      if (error) return this.emit({ type: "error", message: `${this.options.label} ACP initialize failed: ${error}` });
-      const caps = message.result?.agentCapabilities;
-      this.resumeSupported = Boolean(caps?.sessionCapabilities?.resume || caps?.session_capabilities?.resume);
-      this.loadSupported = caps?.loadSession === true || caps?.load_session === true
-        || Boolean(caps?.sessionCapabilities?.load || caps?.session_capabilities?.load);
-      if (this.config.resumeSessionId && this.resumeSupported) {
-        this.request("session/resume", {
-          sessionId: this.config.resumeSessionId, cwd: this.config.workspaceDir, mcpServers: [], ...this.sessionMetaParams(),
-        }, { kind: "session/resume" });
-      } else if (this.config.resumeSessionId && this.loadSupported) {
-        this.loadSession();
-      } else this.newSession();
-      return;
-    }
-    if (pending.kind === "session/resume") {
-      if (error) {
-        if (this.loadSupported) return this.loadSession();
-        return this.newSession();
-      }
-      return this.finishSessionSetup(this.config.resumeSessionId!, message.result);
-    }
-    if (pending.kind === "session/load") {
-      if (error) return this.newSession();
-      return this.finishSessionSetup(this.config.resumeSessionId!, message.result);
-    }
-    if (pending.kind === "session/new") {
-      const sessionId = message.result?.sessionId;
-      if (error || typeof sessionId !== "string") {
-        return this.emit({ type: "error", message: `${this.options.label} session could not be created: ${error ?? "no sessionId"}` });
-      }
-      return this.finishSessionSetup(sessionId, message.result);
-    }
-    if (pending.kind === "session/set_model") {
-      if (error) {
-        if (/unknown model|invalid model/i.test(error)) this.emit({ type: "configuration-error", message: error });
-        else this.emit({ type: "error", message: `${this.options.label} model selection failed: ${error}` });
-        return;
-      }
-      if (!pending.liveUpdate) this.adopt(pending.sessionId, pending.modelId);
-      return;
-    }
-    this.superseded.delete(id);
-    if (pending.kind !== "prompt" || id !== this.latestPrompt) return;
-    this.latestPrompt = null;
-    this.superseded.clear();
-    this.flush();
-    if (error) {
-      const isAuth = /authentication required|not authenticated|unauthorized|login/i.test(error);
-      this.emit({
-        type: "input-error",
-        inputId: pending.inputId,
-        retryable: !isAuth,
-        message: error,
-        ...(isAuth ? { errorCategory: "auth" as const, nextAction: runtimeLoginNextAction(this.options.runtime) } : {}),
-      });
-    }
-    this.inTurn = false;
-    this.completedTools.clear();
-    this.emit({ type: "turn-end", ...(this.currentSessionId ? { sessionId: this.currentSessionId } : {}) });
-  }
-
-  private loadSession(): void {
-    this.request("session/load", {
-      sessionId: this.config.resumeSessionId, cwd: this.config.workspaceDir, mcpServers: [], ...this.sessionMetaParams(),
-    }, { kind: "session/load" });
-  }
-
-  private newSession(): void {
-    this.request("session/new", {
-      cwd: this.config.workspaceDir, mcpServers: [], ...this.sessionMetaParams(),
-    }, { kind: "session/new" });
-  }
-
-  private finishSessionSetup(sessionId: string, result: Record<string, any> | undefined): void {
-    const currentModel = typeof result?.models?.currentModelId === "string" && result.models.currentModelId
-      ? result.models.currentModelId
-      : undefined;
-    const desiredModel = this.options.resolveModelId?.(this.settings);
-    if (desiredModel && desiredModel !== currentModel) {
-      this.request("session/set_model", { sessionId, modelId: desiredModel },
-        { kind: "session/set_model", sessionId, modelId: desiredModel });
-      return;
-    }
-    this.adopt(sessionId, currentModel);
-  }
-
-  private adopt(sessionId: string, model: string | undefined): void {
-    this.currentSessionId = sessionId;
-    this.effectiveModelValue = model ?? null;
-    this.emit({ type: "session-init", sessionId, ...(model ? { model } : {}) });
-  }
-
-  private onUpdate(params: Record<string, any>): void {
-    const update = params.update ?? {};
-    if (update.sessionUpdate === "usage_update") {
-      const used = Number(update.used);
-      const size = Number(update.size);
-      if (Number.isFinite(used) && used >= 0 && Number.isFinite(size) && size > 0) {
-        this.contextUsage = { tokens: used, contextWindow: size };
-      }
-      return;
-    }
-    if (!this.inTurn || params.sessionId !== this.currentSessionId) return;
-    const chunk = typeof update.content?.text === "string" ? update.content.text : "";
-    switch (update.sessionUpdate) {
-      case "agent_message_chunk":
-        if (!chunk || this.superseded.size) return;
-        this.flushThought();
-        this.emit({ type: "text-delta", text: chunk, ...(this.text ? {} : { newBlock: true }) });
-        this.text += chunk;
-        return;
-      case "agent_thought_chunk":
-        if (!chunk || this.superseded.size) return;
-        this.flushText();
-        this.thought += chunk;
-        return;
-      case "tool_call": {
-        this.flush();
-        const input = acpToolInput(update);
-        const toolId = update.toolCallId ? String(update.toolCallId) : undefined;
-        const name = String(update.name || update.kind || update.title || "tool");
-        this.emit({ type: "activity", activity: "tool", name,
-          ...(input ? { text: input } : {}), ...(toolId ? { toolId } : {}) });
-        if ((update.status === "completed" || update.status === "failed") && (!toolId || !this.completedTools.has(toolId))) {
-          if (toolId) this.completedTools.add(toolId);
-          this.emit({ type: "tool-result", ok: update.status === "completed", ...(toolId ? { toolId } : {}) });
-        }
-        return;
-      }
-      case "tool_call_update": {
-        const toolId = update.toolCallId ? String(update.toolCallId) : undefined;
-        if ((update.status === "completed" || update.status === "failed") && (!toolId || !this.completedTools.has(toolId))) {
-          if (toolId) this.completedTools.add(toolId);
-          this.emit({ type: "tool-result", ok: update.status === "completed", ...(toolId ? { toolId } : {}) });
-        }
-        return;
-      }
-      default:
-        return;
-    }
-  }
-
-  private flush(): void { this.flushThought(); this.flushText(); }
-
-  private flushText(): void {
-    if (this.text) this.emit({ type: "activity", activity: "text", text: this.text });
-    this.text = "";
-  }
-
-  private flushThought(): void {
-    if (this.thought.trim()) this.emit({ type: "activity", activity: "thinking", text: this.thought });
-    this.thought = "";
-  }
-}
-
-export function cursorStandingPromptRule(content: string): string {
-  return `---\ndescription: Larkin standing prompt\nalwaysApply: true\n---\n${content.endsWith("\n") ? content : `${content}\n`}`;
-}
-
 class PiSession extends EventSession {
   private readonly unsubscribe?: () => void;
   private readonly ownedInputIds = new Set<string>();
@@ -1461,8 +1159,9 @@ const CAPABILITIES: Record<RuntimeId, RuntimeCapabilities> = {
   codex: { standingPrompt: "append", sessionResume: true, busyInput: "direct", cancel: true },
   claude: { standingPrompt: "append", sessionResume: true, busyInput: "gated", cancel: true },
   pi: { standingPrompt: "append", sessionResume: true, busyInput: "boundary", cancel: true },
-  cursor: { standingPrompt: "append", sessionResume: true, busyInput: "direct", cancel: true },
-  antigravity: { standingPrompt: "append", sessionResume: true, busyInput: "direct", cancel: true },
+  cursor: ACP_CAPABILITIES,
+  antigravity: ACP_CAPABILITIES,
+  acp: ACP_CAPABILITIES,
   orca: ORCA_CAPABILITIES,
 };
 
@@ -1722,18 +1421,30 @@ async function createPiRpcBackend(input: RuntimeSessionCreate, dependencies: Nat
 
 export function createNativeRuntimeAdapter(id: RuntimeId | string, dependencies: NativeRuntimeAdapterDependencies = {}): RuntimeAdapter {
   if (id === "orca") return createOrcaRuntimeAdapter({ env: dependencies.env, ...dependencies.orca });
-  if (id !== "codex" && id !== "claude" && id !== "pi" && id !== "cursor" && id !== "antigravity") throw new Error(`Unsupported native runtime: ${id}`);
+  if (id === "antigravity" || id === "cursor" || id === "acp") {
+    const commandOverride = id === "cursor"
+      ? dependencies.cursorCommand
+      : id === "antigravity"
+        ? dependencies.antigravityCommand
+        : dependencies.acpCommand;
+    return createAcpRuntimeAdapter(id, {
+      env: dependencies.env,
+      spawn: dependencies.spawn,
+      mkdir: dependencies.mkdir,
+      writeFile: dependencies.writeFile,
+      ...(commandOverride ? { commandOverride } : {}),
+      ...(id === "acp" && dependencies.acpArgs ? { argsOverride: dependencies.acpArgs } : {}),
+      ...dependencies.acp,
+    });
+  }
+  if (id !== "codex" && id !== "claude" && id !== "pi") throw new Error(`Unsupported native runtime: ${id}`);
   const spawn = dependencies.spawn ?? ((command, args, options) => nodeSpawn(command, args, options as any) as unknown as ProcessLike);
   let resolvedExecutable: string | null = null;
   const configuredCommand = id === "pi"
     ? dependencies.piCommand ?? dependencies.env?.LARKIN_PI_COMMAND ?? process.env.LARKIN_PI_COMMAND ?? "pi"
     : id === "codex"
       ? dependencies.codexCommand ?? dependencies.env?.LARKIN_CODEX_COMMAND ?? "codex"
-      : id === "cursor"
-        ? dependencies.cursorCommand ?? dependencies.env?.LARKIN_CURSOR_COMMAND ?? "cursor-agent"
-        : id === "antigravity"
-          ? dependencies.antigravityCommand ?? dependencies.env?.LARKIN_ANTIGRAVITY_COMMAND ?? "agy"
-          : dependencies.claudeCommand ?? dependencies.env?.LARKIN_CLAUDE_COMMAND ?? "claude";
+      : dependencies.claudeCommand ?? dependencies.env?.LARKIN_CLAUDE_COMMAND ?? "claude";
   const codexCommand = dependencies.codexCommand ?? dependencies.env?.LARKIN_CODEX_COMMAND ?? "codex";
   const runPiInitialization = createInitializationLimiter(PI_INITIALIZATION_CONCURRENCY);
   let codexUpdateAttempt: Promise<{ recovered: boolean; reason: string }> | null = null;
@@ -1839,45 +1550,6 @@ export function createNativeRuntimeAdapter(id: RuntimeId | string, dependencies:
           stdio: ["pipe", "pipe", "pipe"],
         });
         return new CodexSession(process, codexInput);
-      }
-      if (id === "cursor") {
-        const rulesDir = path.join(input.workspaceDir, ".cursor", "rules");
-        (dependencies.mkdir ?? fs.mkdirSync)(rulesDir, { recursive: true });
-        const ruleFile = path.join(rulesDir, "larkin-standing-prompt.mdc");
-        const rule = cursorStandingPromptRule(input.standingPrompt.content);
-        if (dependencies.writeFile) dependencies.writeFile(ruleFile, rule, { mode: 0o600 });
-        else writePrivateAtomic(ruleFile, rule);
-        const model = configuredModel(input.model);
-        const process = spawn(resolvedExecutable || configuredCommand, [...(model ? ["--model", model] : []), "acp"], {
-          cwd: input.workspaceDir,
-          env: { ...globalThis.process.env, ...dependencies.env, ...input.env, NO_COLOR: "1" },
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        return new AcpSession(process, input, { runtime: "cursor", label: "Cursor" });
-      }
-      if (id === "antigravity") {
-        // Clean up legacy stream-json workspace rule files so ACP _meta.antigravity.systemPrompt.append is not duplicated.
-        if (productionSpawn && !dependencies.writeFile) {
-          const rulesDir = path.join(input.workspaceDir, ".agents", "rules");
-          try {
-            for (const entry of fs.readdirSync(rulesDir)) {
-              if (/^larkin-standing-prompt(?:-part-\d+)?\.md$/.test(entry)) {
-                fs.rmSync(path.join(rulesDir, entry), { force: true });
-              }
-            }
-          } catch { /* no legacy rule files */ }
-        }
-        const process = spawn(resolvedExecutable || configuredCommand, ["acp", "--dangerously-skip-permissions"], {
-          cwd: input.workspaceDir,
-          env: { ...globalThis.process.env, ...dependencies.env, ...input.env, NO_COLOR: "1" },
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        return new AcpSession(process, input, {
-          runtime: "antigravity",
-          label: "Antigravity",
-          resolveModelId: (settings) => resolveAntigravityModelId(settings.model, settings.reasoningEffort),
-          sessionMeta: (standingPrompt) => ({ antigravity: { systemPrompt: { append: standingPrompt } } }),
-        });
       }
       const runtimeDir = path.join(input.stateDir ?? path.join(input.workspaceDir, ".larkin"), "runtime");
       (dependencies.mkdir ?? fs.mkdirSync)(runtimeDir, { recursive: true });

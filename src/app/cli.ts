@@ -74,7 +74,7 @@ List every configured Agent and its current local status. Use --json for daemon/
   model: `Usage: larkin model [<model>] [--agent <App ID>]
 Show or change an Agent model.`,
   runtime: `Usage: larkin runtime [<runtime>] [--agent <App ID>] [--model <model>]
-Show or change an Agent runtime. User-facing ids: pi | codex | claude | cursor | antigravity | orca. A missing executable is rejected and does not write config.`,
+Show or change an Agent runtime. User-facing ids: pi | codex | claude | cursor | antigravity | orca | acp. A missing executable is rejected and does not write config.`,
   effort: `Usage: larkin effort [<level>|clear|default] [--agent <App ID>]
 Show or change an Agent reasoning effort; clear/default restores the Runtime default.`,
   chats: `Usage: larkin chats [--agent <App ID>]
@@ -96,6 +96,10 @@ Examples:
 Orca runtime (user terminal only):
   larkin config orca bot <Orca bot name> [--orca-chat <chat id>] [--agent <App ID>]
   Binds the bot and its Home chat (or the open chat --orca-chat names) that Larkin drives.
+
+Generic ACP runtime (user terminal only):
+  larkin config acp set <command> [--] [args...] [--agent <App ID>]
+  Configures the explicit ACP agent executable and argv array (never shell-joined) for runtime "acp".
 
 Credentials, internal paths, serverId, activeAgent, and raw config are never exposed here.`,
   session: `Usage: larkin session reset --agent <App ID> --json [--wait-ready <seconds>] [--force]

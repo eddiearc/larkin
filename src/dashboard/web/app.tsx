@@ -260,6 +260,9 @@ const SECTION_FIELDS = {
   advanced: ["sandbox", "auditEnabled", "auditGapMinutes"],
 } as const;
 
+/** Empty string means "keep Orca's current setting" (do not pass --model / --effort to `orca bot set`). */
+const ORCA_KEEP_CURRENT = "";
+
 interface OrcaBotDraft {
   bot: string;
   agent: string;
@@ -268,11 +271,12 @@ interface OrcaBotDraft {
 }
 
 function orcaBotDraftFromSummary(bot: OrcaBotSummary): OrcaBotDraft {
+  const fallback = bot.settingsKnown === true ? "default" : ORCA_KEEP_CURRENT;
   return {
     bot: bot.name,
     agent: bot.agent,
-    model: bot.model || "default",
-    effort: bot.effort || "default",
+    model: bot.model ?? fallback,
+    effort: bot.effort ?? fallback,
   };
 }
 
@@ -476,19 +480,41 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
   const efforts = directoryReady && model !== "default" ? models.find((item) => item.id === model)?.supportedReasoningEfforts || [] : [];
   const orcaModelsReady = orcaModels?.agent === activeOrcaAgent && orcaModels.status === "ready" && orcaModels.available;
   const orcaModelsLoading = orcaModels?.agent === activeOrcaAgent && orcaModels.status === "loading";
-  const currentOrcaModel = orcaBotDraft?.model || "default";
-  const currentOrcaEffort = orcaBotDraft?.effort || "default";
+  const currentOrcaModel = orcaBotDraft?.model ?? ORCA_KEEP_CURRENT;
+  const currentOrcaEffort = orcaBotDraft?.effort ?? ORCA_KEEP_CURRENT;
+  const orcaAgentChanged = Boolean(orcaBotBaseline && orcaBotDraft && orcaBotDraft.agent !== orcaBotBaseline.agent);
+  const orcaModelBaselineUnknown = orcaBotBaseline?.model === ORCA_KEEP_CURRENT;
+  const orcaEffortBaselineUnknown = orcaBotBaseline?.effort === ORCA_KEEP_CURRENT;
+  const showKeepCurrentOrcaModel = currentOrcaModel === ORCA_KEEP_CURRENT || orcaModelBaselineUnknown;
+  const showKeepCurrentOrcaEffort = currentOrcaEffort === ORCA_KEEP_CURRENT || orcaEffortBaselineUnknown;
+  const keepCurrentOrcaLabel = orcaAgentChanged ? "跟随新智能体默认" : "保持 Orca 当前设置";
   const visibleOrcaModels = orcaModelsReady
-    ? (orcaModels.models.some((item) => item.id === currentOrcaModel)
-      ? orcaModels.models
-      : [{ id: currentOrcaModel, label: `${currentOrcaModel} · 当前配置` }, ...orcaModels.models])
+    ? [
+      ...(showKeepCurrentOrcaModel ? [{ id: ORCA_KEEP_CURRENT, label: keepCurrentOrcaLabel }] : []),
+      ...(currentOrcaModel !== ORCA_KEEP_CURRENT && !orcaModels.models.some((item) => item.id === currentOrcaModel)
+        ? [{ id: currentOrcaModel, label: `${currentOrcaModel} · 当前配置` }]
+        : []),
+      ...orcaModels.models,
+    ]
     : [{
       id: currentOrcaModel,
-      label: `${currentOrcaModel} · 当前配置（${orcaModelsLoading ? "模型目录加载中" : "模型目录不可用"}）`,
+      label: currentOrcaModel === ORCA_KEEP_CURRENT
+        ? `${keepCurrentOrcaLabel}（${orcaModelsLoading ? "模型目录加载中" : "模型目录不可用"}）`
+        : `${currentOrcaModel} · 当前配置（${orcaModelsLoading ? "模型目录加载中" : "模型目录不可用"}）`,
     }];
-  const orcaEfforts = orcaModelsReady
-    ? (orcaModels.models.find((item) => item.id === currentOrcaModel)?.supportedReasoningEfforts || [])
-    : [];
+  const orcaEfforts = useMemo(() => {
+    if (!orcaModelsReady || !orcaModels) return [];
+    if (currentOrcaModel === ORCA_KEEP_CURRENT) {
+      const merged: string[] = [];
+      for (const item of orcaModels.models) {
+        for (const level of item.supportedReasoningEfforts || []) {
+          if (!merged.includes(level)) merged.push(level);
+        }
+      }
+      return merged;
+    }
+    return orcaModels.models.find((item) => item.id === currentOrcaModel)?.supportedReasoningEfforts || [];
+  }, [currentOrcaModel, orcaModels, orcaModelsReady]);
   const visibleOrcaAgents = useMemo(() => {
     const list = [...(orcaDirectory?.agents || [])];
     if (activeOrcaAgent && !list.some((item) => item.id === activeOrcaAgent)) {
@@ -571,23 +597,29 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
         const agentChanged = orcaBotDraft.agent !== orcaBotBaseline.agent;
         if (agentChanged) {
           botPayload.agent = orcaBotDraft.agent;
-          if (orcaBotDraft.model !== "default") botPayload.model = orcaBotDraft.model;
-          if (orcaBotDraft.effort !== "default") botPayload.effort = orcaBotDraft.effort;
+          if (orcaBotDraft.model !== ORCA_KEEP_CURRENT) botPayload.model = orcaBotDraft.model;
+          if (orcaBotDraft.effort !== ORCA_KEEP_CURRENT) botPayload.effort = orcaBotDraft.effort;
         } else {
-          if (orcaBotDraft.model !== orcaBotBaseline.model) botPayload.model = orcaBotDraft.model;
-          if (orcaBotDraft.effort !== orcaBotBaseline.effort) botPayload.effort = orcaBotDraft.effort;
+          if (orcaBotDraft.model !== orcaBotBaseline.model && orcaBotDraft.model !== ORCA_KEEP_CURRENT) {
+            botPayload.model = orcaBotDraft.model;
+          }
+          if (orcaBotDraft.effort !== orcaBotBaseline.effort && orcaBotDraft.effort !== ORCA_KEEP_CURRENT) {
+            botPayload.effort = orcaBotDraft.effort;
+          }
         }
-        const savedBot = await mutateOrcaBot(botPayload);
-        updatedOrcaBot = savedBot.bot;
-        const syncedDraft = orcaBotDraftFromSummary(updatedOrcaBot);
-        setOrcaBotBaseline(syncedDraft);
-        setOrcaBotDraft(syncedDraft);
-        setOrcaDirectory((current) => current ? {
-          ...current,
-          bots: current.bots.map((item) => item.name === updatedOrcaBot!.name
-            ? { ...item, ...updatedOrcaBot, chats: updatedOrcaBot!.chats.length ? updatedOrcaBot!.chats : item.chats }
-            : item),
-        } : current);
+        if (Object.keys(botPayload).length > 1) {
+          const savedBot = await mutateOrcaBot(botPayload);
+          updatedOrcaBot = savedBot.bot;
+          const syncedDraft = orcaBotDraftFromSummary(updatedOrcaBot);
+          setOrcaBotBaseline(syncedDraft);
+          setOrcaBotDraft(syncedDraft);
+          setOrcaDirectory((current) => current ? {
+            ...current,
+            bots: current.bots.map((item) => item.name === updatedOrcaBot!.name
+              ? { ...item, ...updatedOrcaBot, chats: updatedOrcaBot!.chats.length ? updatedOrcaBot!.chats : item.chats }
+              : item),
+          } : current);
+        }
       }
       if (runtimeDirty) {
         try {
@@ -732,7 +764,14 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
   const orcaAvailable = runtime === "orca" && orcaDirectory?.status === "ready" && orcaDirectory.available;
   const orcaBots = orcaDirectory?.bots || [];
   const orcaBoundBotMissing = Boolean(selectedOrcaBotName) && orcaAvailable && !selectedOrcaBot;
-  const showOrcaChatSelect = Boolean(selectedOrcaBot && (selectedOrcaBot.chats.length > 1 || (selectedOrcaChat && !selectedOrcaBot.chats.find((chat) => chat.id === selectedOrcaChat)?.home)));
+  const hasNonHomeOpenChat = Boolean(selectedOrcaBot?.chats.some((chat) => !chat.home));
+  const showOrcaChatSelect = Boolean(
+    selectedOrcaBot && (
+      selectedOrcaBot.chats.length > 1
+      || hasNonHomeOpenChat
+      || (selectedOrcaChat && !selectedOrcaBot.chats.find((chat) => chat.id === selectedOrcaChat)?.home)
+    ),
+  );
   return <div className="configuration-page">
     <section className="config-section"><div className="section-heading"><div><h3>模型</h3><p>这个 Agent 用哪个 Runtime 和模型。保存后自动应用，Agent 正忙时会等它空下来再切换。</p></div><Badge className={config.apply.applyState === "pending" ? "warning" : "success"}>{applyStateLabel}</Badge></div>
       <p className="cli-guidance">更多选项可以让 Agent 运行 <code>larkin config --help</code> 自己改。</p>
@@ -774,7 +813,10 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
               disabled={loading}
               onChange={(event) => update("orcaChat", event.target.value)}
             >
-              <option value="">默认（Home 对话）</option>
+              <option value="">{selectedOrcaBot.hasHomeChat ? "默认（Home 对话）" : "默认（Home 对话，当前未打开）"}</option>
+              {selectedOrcaChat && !selectedOrcaBot.chats.some((chat) => chat.id === selectedOrcaChat) ? (
+                <option value={selectedOrcaChat}>{`${selectedOrcaChat.slice(0, 8)} · 当前绑定`}</option>
+              ) : null}
               {selectedOrcaBot.chats.map((chat) => (
                 <option value={chat.id} key={chat.id}>
                   {`${chat.home ? "Home" : (chat.title || chat.id.slice(0, 8))} · ${chat.id.slice(0, 8)}`}
@@ -816,8 +858,12 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
               disabled={loading || !visibleOrcaAgents.length}
               onChange={(event) => {
                 const nextAgent = event.target.value;
-                // Switching Orca bot agent clears its previous model and effort on Orca.
-                setOrcaBotDraft((current) => current ? { ...current, agent: nextAgent, model: "default", effort: "default" } : current);
+                // Switching Orca bot agent clears its previous model and effort on Orca; switching back restores baseline.
+                setOrcaBotDraft((current) => {
+                  if (!current) return current;
+                  if (orcaBotBaseline && nextAgent === orcaBotBaseline.agent) return { ...orcaBotBaseline };
+                  return { ...current, agent: nextAgent, model: ORCA_KEEP_CURRENT, effort: ORCA_KEEP_CURRENT };
+                });
               }}
             >
               {visibleOrcaAgents.map((item) => (
@@ -830,11 +876,20 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
               disabled={loading || !orcaModelsReady}
               onChange={(event) => {
                 const nextModel = event.target.value;
-                const nextEfforts = orcaModels?.models.find((item) => item.id === nextModel)?.supportedReasoningEfforts || [];
+                const nextEfforts = nextModel === ORCA_KEEP_CURRENT
+                  ? []
+                  : (orcaModels?.models.find((item) => item.id === nextModel)?.supportedReasoningEfforts || []);
                 setOrcaBotDraft((current) => {
                   if (!current) return current;
-                  const keepEffort = current.effort === "default" || nextEfforts.includes(current.effort);
-                  return { ...current, model: nextModel, effort: keepEffort ? current.effort : "default" };
+                  if (current.effort === ORCA_KEEP_CURRENT || current.effort === "default") {
+                    return { ...current, model: nextModel };
+                  }
+                  const keepEffort = nextModel === ORCA_KEEP_CURRENT || nextEfforts.includes(current.effort);
+                  return {
+                    ...current,
+                    model: nextModel,
+                    effort: keepEffort ? current.effort : (orcaEffortBaselineUnknown ? ORCA_KEEP_CURRENT : "default"),
+                  };
                 });
               }}
             >
@@ -846,8 +901,9 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
               disabled={loading || !orcaModelsReady || !orcaEfforts.length}
               onChange={(event) => setOrcaBotDraft((current) => current ? { ...current, effort: event.target.value } : current)}
             >
-              <option value="default">default · 不指定</option>
-              {currentOrcaEffort !== "default" && !orcaEfforts.includes(currentOrcaEffort) ? (
+              {showKeepCurrentOrcaEffort ? <option value={ORCA_KEEP_CURRENT}>{keepCurrentOrcaLabel}</option> : null}
+              <option value="default">default · 恢复默认</option>
+              {currentOrcaEffort !== ORCA_KEEP_CURRENT && currentOrcaEffort !== "default" && !orcaEfforts.includes(currentOrcaEffort) ? (
                 <option value={currentOrcaEffort}>{`${currentOrcaEffort} · 当前配置`}</option>
               ) : null}
               {orcaEfforts.map((value) => <option value={value} key={value}>{value}</option>)}

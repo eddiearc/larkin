@@ -80,6 +80,8 @@ export interface OrcaBotSummary {
   agent: string;
   model: string | null;
   effort: string | null;
+  /** False when Orca did not report launch/model/effort (e.g. `orca bot list`), so callers must not treat null as explicit "default". */
+  settingsKnown?: boolean;
   paused: boolean;
   hasHomeChat: boolean;
   chatCount: number;
@@ -191,7 +193,7 @@ export function assertValidOrcaEffort(effort: unknown): string {
   return effort;
 }
 
-function parseOrcaBotEntry(entry: Record<string, unknown>, chats: OrcaBotChatSummary[] = []): OrcaBotSummary | null {
+function parseOrcaBotEntry(entry: Record<string, unknown>, chats: OrcaBotChatSummary[] = [], settingsKnown?: boolean): OrcaBotSummary | null {
   const name = typeof entry.name === "string" ? entry.name.trim() : "";
   if (!name) return null;
   const launch = asRecord(entry.launch);
@@ -205,12 +207,19 @@ function parseOrcaBotEntry(entry: Record<string, unknown>, chats: OrcaBotChatSum
     ?? nonDefaultString(launch.reasoningEffort)
     ?? nonDefaultString(launchOptions.effort)
     ?? nonDefaultString(launchOptions.reasoningEffort);
+  const inferredKnown = settingsKnown ?? (
+    Object.hasOwn(entry, "launch")
+    || Object.hasOwn(entry, "model")
+    || Object.hasOwn(entry, "effort")
+    || Object.hasOwn(entry, "reasoningEffort")
+  );
   return {
     id: typeof entry.id === "string" ? entry.id : name,
     name: entry.name as string,
     agent: typeof entry.agent === "string" ? entry.agent : "",
     model,
     effort,
+    settingsKnown: inferredKnown,
     paused: entry.paused === true,
     hasHomeChat: openChats.some((chat) => chat.home) || chatsMeta.home === true,
     chatCount: openChats.length || (typeof chatsMeta.count === "number" ? chatsMeta.count : 0),
@@ -414,12 +423,13 @@ export async function updateOrcaBotSettings(input: {
     throw new Error(`更新 Orca Bot 设置失败：${updated.errorMessage || updated.error}`);
   }
   const botEntry = asRecord(updated.result.bot);
-  const parsed = parseOrcaBotEntry(Object.keys(botEntry).length ? botEntry : {
+  const hasReturnedBot = Object.keys(botEntry).length > 0;
+  const parsed = parseOrcaBotEntry(hasReturnedBot ? botEntry : {
     name: bot,
     agent: agent ?? "",
-    model: model ?? null,
-    effort: effort ?? null,
-  });
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+  }, [], hasReturnedBot ? true : false);
   if (!parsed) throw new Error("更新 Orca Bot 设置失败：Orca 返回的 bot 数据无效");
   return parsed;
 }

@@ -147,6 +147,7 @@ export interface OrcaBotSummary {
   agent: string;
   model: string | null;
   effort: string | null;
+  settingsKnown?: boolean;
   paused: boolean;
   hasHomeChat: boolean;
   chatCount: number;

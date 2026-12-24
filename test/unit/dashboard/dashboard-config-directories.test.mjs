@@ -951,3 +951,59 @@ test("Orca dashboard endpoints degrade gracefully when Orca is not installed or 
   assert.equal(offlineModels.body.reason, "unavailable");
   assert.match(offlineModels.body.message, /暂时无法读取 Orca 智能体 antigravity 的模型列表/);
 });
+
+test("Orca dashboard endpoints report omitted bot list model/effort as null/unknown and forward only provided fields to orca bot set", async () => {
+  const { createDashboardConfigController, createOrcaDirectoryResolver } = await import(`${CONTROLLER}?orca-partial-set=${Date.now()}`);
+  const f = fixture();
+  onTestFinished(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  const HOME_CHAT = "00000000-1111-4222-8333-444444444444";
+  const calls = [];
+  const okJson = (result) => ({ status: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" });
+  const controller = createDashboardConfigController({
+    csrfCapability: "test",
+    env: f.env,
+    orcaDirectoryResolver: createOrcaDirectoryResolver({
+      runOrca: async (_command, args) => {
+        calls.push([...args]);
+        if (args[0] === "bot" && args[1] === "list") {
+          return okJson({ bots: [{ id: "b1", name: "HelperBot", agent: "antigravity", paused: false, chats: { count: 1, home: true } }] });
+        }
+        if (args[0] === "bot" && args[1] === "chats") {
+          return okJson({ bot: "HelperBot", chats: [{ id: HOME_CHAT, title: "Home", home: true, closed: false }] });
+        }
+        if (args[0] === "agent" && args[1] === "installed") {
+          return okJson({ agents: [{ id: "antigravity", name: "Antigravity", default: false }] });
+        }
+        if (args[0] === "bot" && args[1] === "set") {
+          return okJson({
+            bot: {
+              id: "b1",
+              name: "HelperBot",
+              agent: "antigravity",
+              paused: false,
+              launch: { model: "gemini-4-neon", options: { effort: "high" } },
+            },
+          });
+        }
+        return { status: 1, stdout: "", stderr: "unexpected" };
+      },
+    }),
+  });
+
+  const listed = await get(controller, "/api/orca/bots");
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.bots[0].model, null);
+  assert.equal(listed.body.bots[0].effort, null);
+  assert.equal(listed.body.bots[0].settingsKnown, false);
+
+  const effortOnly = await patch(controller, { bot: "HelperBot", effort: "high" }, "/api/orca/bot");
+  assert.equal(effortOnly.status, 200);
+  assert.deepEqual(calls.at(-1), ["bot", "set", "--bot", "HelperBot", "--effort", "high", "--json"]);
+  assert.equal(effortOnly.body.bot.model, "gemini-4-neon");
+  assert.equal(effortOnly.body.bot.effort, "high");
+  assert.equal(effortOnly.body.bot.settingsKnown, true);
+
+  const modelOnly = await patch(controller, { bot: "HelperBot", model: "gemini-4-carbon" }, "/api/orca/bot");
+  assert.equal(modelOnly.status, 200);
+  assert.deepEqual(calls.at(-1), ["bot", "set", "--bot", "HelperBot", "--model", "gemini-4-carbon", "--json"]);
+});

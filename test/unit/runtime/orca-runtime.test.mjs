@@ -310,6 +310,7 @@ test("listOrcaBots parses local bots and open chats, reads launch model/effort, 
     agent: "antigravity",
     model: "gemini-4-neon",
     effort: "high",
+    settingsKnown: true,
     paused: false,
     hasHomeChat: true,
     chatCount: 2,
@@ -423,4 +424,46 @@ test("updateOrcaBotSettings passes strict argv to orca bot set, parses updated l
     () => updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "HelperBot", effort: "--high" }, runOrca }),
     /思考档位格式无效/,
   );
+});
+
+test("listOrcaBots marks omitted model/effort as unknown (null, settingsKnown: false) and updateOrcaBotSettings passes only changed fields", async () => {
+  const calls = [];
+  const runOrca = async (_command, args) => {
+    calls.push([...args]);
+    if (args[0] === "bot" && args[1] === "list") {
+      return ok({
+        bots: [
+          { id: "bot-real-1", name: "HelperBot", agent: "antigravity", paused: false, chats: { count: 1, home: true } },
+        ],
+      });
+    }
+    if (args[0] === "bot" && args[1] === "chats") {
+      return ok({ bot: "HelperBot", chats: [{ id: CHAT, title: "Home", home: true, closed: false }] });
+    }
+    if (args[0] === "bot" && args[1] === "set") {
+      return ok({
+        bot: {
+          id: "bot-real-1",
+          name: "HelperBot",
+          agent: "antigravity",
+          paused: false,
+          launch: { model: "gemini-4-carbon", options: { effort: "high" } },
+        },
+      });
+    }
+    return { status: 1, stdout: "", stderr: "unexpected" };
+  };
+  const [listed] = await listOrcaBots({ command: "orca", env: {}, runOrca });
+  assert.equal(listed.model, null);
+  assert.equal(listed.effort, null);
+  assert.equal(listed.settingsKnown, false, "omitted model/effort in orca bot list must not be treated as explicit default");
+
+  const effortOnly = await updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "HelperBot", effort: "high" }, runOrca });
+  assert.deepEqual(calls.at(-1), ["bot", "set", "--bot", "HelperBot", "--effort", "high", "--json"]);
+  assert.equal(effortOnly.settingsKnown, true);
+  assert.equal(effortOnly.model, "gemini-4-carbon");
+  assert.equal(effortOnly.effort, "high");
+
+  await updateOrcaBotSettings({ command: "orca", env: {}, settings: { bot: "HelperBot", model: "gemini-4-carbon" }, runOrca });
+  assert.deepEqual(calls.at(-1), ["bot", "set", "--bot", "HelperBot", "--model", "gemini-4-carbon", "--json"]);
 });

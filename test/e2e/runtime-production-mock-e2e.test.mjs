@@ -51,7 +51,7 @@ test("production HostShell fresh reset blocks issue-14 backlog, then preserves d
     return session;
   } };
   const runtimeHost = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(),
-    stateStoreFor: (id) => stores.get(id), assertOfficialCliReady: () => {} });
+    stateStoreFor: (id) => stores.get(id), assertOfficialCliReady: () => {}, notificationCoalesce: { delayMs: 0 } });
   const agents = ids.map((agentId) => ({ agentId, name: agentId, runtime: "codex", model: "mock",
     feishuAppId: agentId, feishuProfile: agentId, feishuAppSecret: "fixture-secret",
     feishuDomain: "https://open.feishu.cn",
@@ -77,7 +77,7 @@ test("production HostShell fresh reset blocks issue-14 backlog, then preserves d
     const issue14Bodies = ["consumed-body-must-not-replay", "remaining-body-must-stay-pending"];
     const issue14Receipts = [];
     for (const [index, messageId] of ["om_reset_partial_1", "om_reset_partial_2"].entries()) {
-      const envelope = { message_id: messageId, target: "chat:oc_reset", content: issue14Bodies[index] };
+      const envelope = { message_id: messageId, target: `chat:oc_reset_${index + 1}`, content: issue14Bodies[index] };
       target.appendNdjson("inbox", envelope);
       issue14Receipts.push(await runtimeHost.deliver(ids[0], envelope));
     }
@@ -204,7 +204,7 @@ test("production HostShell context-overflow recovery replays eight retained deli
     sessions.push({ session, input }); return session;
   } };
   const runtimeHost = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(),
-    stateStoreFor: () => store, assertOfficialCliReady: () => {} });
+    stateStoreFor: () => store, assertOfficialCliReady: () => {}, notificationCoalesce: { delayMs: 0 } });
   const agent = { agentId, name: agentId, runtime: "pi", model: "mock", feishuAppId: agentId,
     feishuProfile: agentId, feishuAppSecret: "fixture-secret", feishuDomain: "https://open.feishu.cn",
     workspaceDir: path.join(root, "agents", agentId), stateDir: store.paths.root };
@@ -255,7 +255,7 @@ test("production HostShell projects cached Bot display identity into cold, reset
     return session;
   } };
   const runtimeHost = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(),
-    stateStoreFor: () => store, assertOfficialCliReady: () => {} });
+    stateStoreFor: () => store, assertOfficialCliReady: () => {}, notificationCoalesce: { delayMs: 0 } });
   const agent = { agentId, name: agentId, runtime: "codex", model: "mock-cold",
     feishuAppId: agentId, feishuProfile: agentId, feishuAppSecret: "fixture-secret",
     feishuDomain: "https://open.feishu.cn", larkConfigDir: path.join(root, "lark-cli-config"),
@@ -391,7 +391,7 @@ test("production HostShell startup zero-unread one-shot cannot redeliver post-re
     return session;
   } };
   const runtimeHost = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(),
-    stateStoreFor: () => store, assertOfficialCliReady: () => {} });
+    stateStoreFor: () => store, assertOfficialCliReady: () => {}, notificationCoalesce: { delayMs: 0 } });
   const agent = { agentId, name: agentId, runtime: "codex", model: "mock",
     feishuAppId: agentId, feishuProfile: agentId, feishuAppSecret: "fixture-secret",
     feishuDomain: "https://open.feishu.cn", larkConfigDir: path.join(root, "lark-cli-config"),
@@ -472,6 +472,7 @@ test("CardKit callback -> production HostShell -> durable Reflex -> Runtime -> C
   const runtimeHost = createRuntimeHost({
     adapterFor: () => adapter,
     promptBuilder: new ContextPromptBuilder(),
+    notificationCoalesce: { delayMs: 0 },
     stateStoreFor: () => store,
     assertOfficialCliReady: () => {},
   });
@@ -584,6 +585,7 @@ for (const runtime of ["codex", "claude", "pi"]) {
     const runtimeHost = createRuntimeHost({
       adapterFor: () => adapter,
       promptBuilder: new ContextPromptBuilder(),
+      notificationCoalesce: { delayMs: 0 },
       stateStoreFor: () => store,
       assertOfficialCliReady: () => {},
       telemetry,
@@ -661,7 +663,7 @@ else process.stdout.write(JSON.stringify({ok:true,data:{users:[],bots:[],message
         event_id: `evt_${runtime}_2`, content: "second", create_time: "1784160001000", thread_id: null,
         _mentioned_bot: false, _mention_all: false, _sender_is_bot: true });
       assert.equal(session.prompts.length, 1);
-      assert.equal(session.busyInputs.length, 1);
+      assert.equal(session.busyInputs.length, 0, "same-target arrival while in-flight coalesces without a duplicate busyInput");
       const canonical = store.readNdjson("inbox");
       assert.deepEqual(canonical.map((row) => row.message_id), [`om_${runtime}_1`, `om_${runtime}_2`]);
       assert.equal(canonical[0].sender_id, "ou_sender");
@@ -735,7 +737,8 @@ else process.stdout.write(JSON.stringify({ok:true,data:{users:[],bots:[],message
       session.emit({ type: "turn-end", turnId: `${runtime}-turn` });
       await new Promise((resolve) => setTimeout(resolve, 300));
       assert.equal(session.prompts.length, 2, "partial consumption schedules another production Runtime wake");
-      assert.equal(session.prompts[1].inputId, session.busyInputs[0].inputId, "the replacement wake retains delivery identity");
+      const secondDelivery = store.readJson("runtimeDeliveries", { records: [] }).records.find((row) => row.messageId === `om_${runtime}_2`);
+      assert.equal(session.prompts[1].inputId, secondDelivery.deliveryId, "the replacement wake retains delivery identity");
       session.emit({ type: "turn-start", turnId: `${runtime}-rewake` });
 
       stdout = ""; stderr = "";
@@ -747,7 +750,7 @@ else process.stdout.write(JSON.stringify({ok:true,data:{users:[],bots:[],message
       assert.deepEqual(drained.events.map((event) => event.message_id), [`om_${runtime}_2`]);
       assert.equal(drained.pending_count, 0);
       assert.equal(drained.has_more, false);
-      assert.deepEqual(drained.consumed_delivery_ids, [session.busyInputs[0].inputId]);
+      assert.deepEqual(drained.consumed_delivery_ids, [secondDelivery.deliveryId]);
       guardedStdout = ""; guardedStderr = "";
       assert.equal(runLarkCli(sendArgv, runtimeEnv, guardedDependencies), 0, guardedStderr);
       assert.equal(sent.length, 2, "the provider is called once for each completed intent");
@@ -849,6 +852,7 @@ test("missing-key prompt rejection terminals the HostShell ledger and projects u
   const store = createAgentStateStore(root, agentId);
   const otherStore = createAgentStateStore(root, otherId);
   const runtimeHost = createRuntimeHost({
+    notificationCoalesce: { delayMs: 0 },
     adapterFor: (runtime) => ({
       id: runtime, capabilities: {},
       async createSession(input) { return input.agentId === otherId ? otherSession : session; },

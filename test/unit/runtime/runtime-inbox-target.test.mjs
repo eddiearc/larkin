@@ -191,6 +191,7 @@ test("issue 124 former split envelope fails while the exact persisted canonical 
   const host = createRuntimeHost({
     adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => store,
+    notificationCoalesce: { delayMs: 0 },
   });
   const canonical = { message_id: "om_issue124_counterfactual", target: "thread:oc_issue124:omt_issue124",
     chat_id: "oc_issue124", thread_id: "omt_issue124", content: "canonical" };
@@ -227,6 +228,7 @@ test("Runtime final inputs use exact targets and malformed deliveries fail close
     adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder(),
     stateStoreFor: () => store,
+    notificationCoalesce: { delayMs: 0 },
   });
   host.subscribe((event) => events.push(event));
   const agentId = "cli_targetDefenseA1";

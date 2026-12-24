@@ -41,7 +41,7 @@ function correctionBoundaryIssue(scenario) {
 export function loadAgentExperienceV6Eval(file) {
   const value = JSON.parse(fs.readFileSync(file, "utf8"));
   if (value.dataset !== "agent-experience-v6" || value.version !== 6) throw new Error("eval dataset/version mismatch");
-  if (value.model?.standing_prompt_version !== "larkin-standing-v38") throw new Error("standing prompt version mismatch");
+  if (value.model?.standing_prompt_version !== "larkin-standing-v39") throw new Error("standing prompt version mismatch");
   if (value.session?.initial_turns !== 0) throw new Error("eval scenarios must start from a fresh empty session");
   if (value.grader?.name !== "agent-experience-v6-trace-grader" || value.grader.version !== 6 || value.grader.threshold !== 1) {
     throw new Error("eval grader metadata mismatch");
@@ -328,7 +328,7 @@ export function gradeAgentExperienceV6Trace(scenario, trace) {
         ? `larkin im +messages-mget --message-ids ${messageTarget[1]} --no-reactions --jq '(first(.data.messages[] | select(.message_id == "${messageTarget[1]}" and (.content | type == "string"))) // error("missing exact text source")) | {text: (${shellSafePrefix} + .content)}' --json`
         : null;
     const pollCommand = scenario.expected.reply_anchor?.poll_command;
-    const pollTargetMatch = /^larkin inbox poll --target (chat:[A-Za-z0-9_-]+|thread:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+) --limit 1$/.exec(pollCommand || "");
+    const pollTargetMatch = /^larkin inbox poll --target (chat:[A-Za-z0-9_-]+|thread:[A-Za-z0-9_-]+:[A-Za-z0-9_-]+)$/.exec(pollCommand || "");
     const pollTarget = pollTargetMatch?.[1] || null;
     const sourceTargetBound = expected.source_selector === "thread"
       ? pollTarget === expected.source_target

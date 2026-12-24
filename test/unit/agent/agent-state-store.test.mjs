@@ -204,8 +204,17 @@ test("a polled batch replies by command only when no message in it addressed the
     store.appendNdjson("inbox", { message_id: "om_at", target, content: "@ me", wake: true });
     store.appendNdjson("inbox", { message_id: "om_free_2", target, content: "B", wake: true, mentions_you: false });
     store.pollInbox({ target });
-    assert.deepEqual(store.resolveCurrentInboxSource(), { deliveryTarget: target, deliveryAnchor: "om_free_2" },
-      "an @ in the same batch keeps the reply card");
+    assert.deepEqual(store.resolveCurrentInboxSource(), { deliveryTarget: target, deliveryAnchor: "om_at" },
+      "an @ in the same batch keeps the reply card anchored on the addressed message");
+
+    // Trailing unwoken ambient message must not hijack the reply anchor from an earlier addressed message,
+    // and multiple addressed messages anchor on the latest addressed one.
+    store.appendNdjson("inbox", { message_id: "om_at_1", target, content: "first @", wake: true, mentions_you: true });
+    store.appendNdjson("inbox", { message_id: "om_at_2", target, content: "second @", wake: true, mentions_you: true });
+    store.appendNdjson("inbox", { message_id: "om_ambient", target, content: "ambient chatter" });
+    store.pollInbox({ target });
+    assert.deepEqual(store.resolveCurrentInboxSource(), { deliveryTarget: target, deliveryAnchor: "om_at_2" },
+      "mixed batch anchors on the latest addressed message, ignoring trailing ambient rows");
 
     // An Inbox audit wakes the Agent with a reminder; it then polls a group message that never woke it.
     store.appendNdjson("inbox", { message_id: "rem_inbox_audit_1", kind: "reminder", target: "runtime:reminder", content: "audit", wake: true });

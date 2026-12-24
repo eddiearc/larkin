@@ -28,10 +28,10 @@ for (const resume of [false, true]) {
     } };
     const native = createNativeRuntimeAdapter("codex", { spawn: () => child });
     const adapter = { ...native, async probe() { return { runtime: "codex", state: "ready" }; } };
-    const host = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(), assertOfficialCliReady: () => {} });
+    const host = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(), assertOfficialCliReady: () => {}, notificationCoalesce: { delayMs: 0 } });
     const events = []; host.subscribe(event => events.push(event));
     const agentId = "cli_subagentDelivery";
-    const deliver = (id) => host.deliver(agentId, { message_id: id, chat_id: "oc_subagent", content: "review task" });
+    const deliver = (id) => host.deliver(agentId, { message_id: id, chat_id: `oc_${id}`, content: "review task" });
     try {
       await host.start([{ agentId, name: "reviewer", runtime: "codex", model: "model", workspaceDir: "/tmp", ...(resume ? { sessionId: "root-thread" } : {}) }]);
       await new Promise(resolve => setImmediate(resolve));

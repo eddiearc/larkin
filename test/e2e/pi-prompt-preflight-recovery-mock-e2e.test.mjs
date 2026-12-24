@@ -75,7 +75,7 @@ test("production-order Pi preflight progress preserves one durable Inbox deliver
     probe: async () => ({ runtime: "pi", state: "ready" }), createSession: (input) => native.createSession(input) };
   const host = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(),
     stateStoreFor: () => store, telemetry, retryPolicy: { baseDelayMs: 2, maxDelayMs: 2, maxAttempts: 2 },
-    assertOfficialCliReady: () => {} });
+    assertOfficialCliReady: () => {}, notificationCoalesce: { delayMs: 0 } });
   const target = "chat:oc_private_target";
   const envelope = { message_id: messageId, target, content: "PRIVATE_PROMPT_BODY", wake: true };
   try {
@@ -145,7 +145,7 @@ test("production-shaped Pi RPC Mock proves native retry lifecycle is correlated 
   const native = createNativeRuntimeAdapter("pi", { spawn: () => child });
   const adapter = { id: native.id, capabilities: native.capabilities, probe: async () => ({ runtime: "pi", state: "ready" }), createSession: (input) => native.createSession(isolatedPiInput(input, root)) };
   const host = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => store,
-    assertOfficialCliReady: () => {}, retryPolicy: { baseDelayMs: 2, maxDelayMs: 2, maxAttempts: 1 } });
+    assertOfficialCliReady: () => {}, retryPolicy: { baseDelayMs: 2, maxDelayMs: 2, maxAttempts: 1 }, notificationCoalesce: { delayMs: 0 } });
   const target = "chat:oc_native_retry";
   try {
     fs.mkdirSync(workspaceDir, { recursive: true });
@@ -214,7 +214,7 @@ function recoveryHost(root, scenario, sessions, store, target = `chat:oc_${scena
   const adapter = { id: native.id, capabilities: native.capabilities, probe: async () => ({ runtime: "pi", state: "ready" }),
     createSession: (input) => native.createSession(isolatedPiInput(input, root)) };
   return createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => store,
-    assertOfficialCliReady: () => {}, retryPolicy: { baseDelayMs: 2, maxDelayMs: 2, maxAttempts: 1 } });
+    assertOfficialCliReady: () => {}, retryPolicy: { baseDelayMs: 2, maxDelayMs: 2, maxAttempts: 1 }, notificationCoalesce: { delayMs: 0 } });
 }
 
 async function waitUntil(read, label, timeoutMs = 5_000) {
@@ -304,7 +304,7 @@ test("external Pi production-order preflight timeout stays bounded, pending, obs
     probe: async () => ({ runtime: "pi", state: "ready" }), createSession: (input) => native.createSession(isolatedPiInput(input, root)) };
   const host = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(),
     stateStoreFor: () => store, telemetry, retryPolicy: { baseDelayMs: 2, maxDelayMs: 2, maxAttempts: 0 },
-    assertOfficialCliReady: () => {} });
+    assertOfficialCliReady: () => {}, notificationCoalesce: { delayMs: 0 } });
   const target = "chat:oc_private_timeout_target";
   const envelope = { message_id: messageId, target, content: "PRIVATE_TIMEOUT_BODY", wake: true };
   try {
@@ -370,7 +370,7 @@ test("real Pi adapter missing-key RPC rejection terminals the ledger and project
     probe: async () => ({ runtime: "pi", state: "ready" }), createSession: (input) => native.createSession(input) };
   const events = [];
   const host = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(),
-    stateStoreFor: () => store, assertOfficialCliReady: () => {},
+    stateStoreFor: () => store, assertOfficialCliReady: () => {}, notificationCoalesce: { delayMs: 0 },
     retryPolicy: { baseDelayMs: 60_000, maxDelayMs: 60_000, maxAttempts: 0 } });
   host.subscribe((event) => events.push(event));
   const target = "chat:oc_missing_key_rpc";

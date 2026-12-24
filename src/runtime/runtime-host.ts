@@ -66,6 +66,8 @@ export interface DeliveryRecord {
   retryNotBefore?: string;
   /** Bounded provider identity for a terminal auth failure; never a secret. */
   authProvider?: string;
+  /** False for non-ordinary events (interactions, reminders, doc comments, redeliveries) that never coalesce. */
+  coalesceable?: boolean;
 }
 interface DeliveryFile { version: 1; records: DeliveryRecord[] }
 interface DeliveryStateStore {
@@ -101,12 +103,19 @@ export type DeliveryReceipt =
   | { status: "deferred"; deliveryId: string; reason: string }
   | { status: "error"; deliveryId: string; reason: string; retryable: false };
 
+interface TargetCoalesceWindow {
+  timer: NodeJS.Timeout;
+  firstEnqueuedAt: number;
+}
+
 interface ManagedAgent {
   config: AgentRuntimeConfig; adapter: RuntimeAdapter; session: RuntimeSession | null;
   launchId: string; busy: boolean; submitting: boolean; starting: Promise<RuntimeSession> | null;
   retryAfterSubmit: boolean; retryPendingInFlight: Promise<void> | null;
   records: Map<string, DeliveryRecord>; byMessage: Map<string, string>; generation: number;
   poller: NodeJS.Timeout | null; retryTimer: NodeJS.Timeout | null; deliveryRetryTimer: NodeJS.Timeout | null; recreateAttempts: number;
+  coalesceWindows: Map<string, TargetCoalesceWindow>;
+  inFlightDeliveryIds: Set<string>;
   stabilityTimer: NodeJS.Timeout | null; recreateReason: string | null;
   watchdogTimer: NodeJS.Timeout | null; watchdogEpoch: number; watchdogLastProgressAt: number; watchdogCanceling: boolean;
   activeToolIds: Set<string>; anonToolSeq: number;
@@ -201,6 +210,19 @@ const DEFAULT_TURN_IDLE_TIMEOUT_MS = 180_000;
 const DEFAULT_TOOL_IDLE_TIMEOUT_MS = 900_000;
 const DEFAULT_LIVENESS_PROBE_TIMEOUT_MS = 5_000;
 const DEFAULT_WATCHDOG_CANCEL_GRACE_MS = 3_000;
+const DEFAULT_NOTIFICATION_COALESCE_DELAY_MS = 1_000;
+const DEFAULT_NOTIFICATION_COALESCE_MAX_WAIT_MS = 5_000;
+const SYNTHETIC_MESSAGE_PREFIX = /^(?:rem_|redeliver_|interaction_|doc_comment_)/;
+
+function isCoalesceableInbound(target: string | undefined, messageId: string, kind?: unknown): boolean {
+  if (typeof target !== "string" || (!target.startsWith("chat:") && !target.startsWith("thread:"))) return false;
+  if (typeof kind === "string" && kind.trim().length > 0) return false;
+  return !SYNTHETIC_MESSAGE_PREFIX.test(messageId);
+}
+
+function isCoalesceableRecord(record: DeliveryRecord): boolean {
+  return record.coalesceable !== false && isCoalesceableInbound(record.target, record.messageId);
+}
 
 function parsePositiveTimeoutMs(explicit: number | undefined, envValue: string | undefined, fallback: number): number {
   if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) return Math.floor(explicit);
@@ -491,6 +513,8 @@ export function createRuntimeHost(options: {
   turnEndRetryPolicy?: { baseDelayMs?: number; maxDelayMs?: number; maxAttempts?: number };
   /** Isolated scheduler so persisted turn-end retry deadlines can be tested deterministically. */
   turnEndRetryScheduler?: { now(): number; setTimeout: typeof setTimeout; clearTimeout: typeof clearTimeout };
+  /** Per-target debounce window for ordinary inbound IM notifications (`delayMs: 0` disables debounce, keeping in-flight coalescing). */
+  notificationCoalesce?: { delayMs?: number; maxWaitMs?: number };
   /**
    * Capability-driven supervisor: enforces startup init timeouts for all runtimes,
    * active RPC liveness leases (with cooperative cancel fallback) for runtimes that
@@ -538,8 +562,23 @@ export function createRuntimeHost(options: {
     setTimeout,
     clearTimeout,
   };
-  const emit = (event: RuntimeHostEvent): void => {
-    if (event.type === "delivery") telemetry?.delivery(event.agentId, event.messageId, event.status);
+  const coalesceDelayMs = parseNonNegativeTimeoutMs(
+    options.notificationCoalesce?.delayMs,
+    process.env.LARKIN_NOTIFICATION_COALESCE_DELAY_MS,
+    DEFAULT_NOTIFICATION_COALESCE_DELAY_MS,
+  );
+  const coalesceMaxWaitMs = coalesceDelayMs === 0
+    ? 0
+    : Math.max(
+      coalesceDelayMs,
+      parseNonNegativeTimeoutMs(
+        options.notificationCoalesce?.maxWaitMs,
+        process.env.LARKIN_NOTIFICATION_COALESCE_MAX_WAIT_MS,
+        DEFAULT_NOTIFICATION_COALESCE_MAX_WAIT_MS,
+      ),
+    );
+  const emit = (event: RuntimeHostEvent, recordTelemetry = true): void => {
+    if (recordTelemetry && event.type === "delivery") telemetry?.delivery(event.agentId, event.messageId, event.status);
     for (const listener of listeners) listener(event);
   };
   const runtimeEnv = (config: AgentRuntimeConfig, generation?: string): NodeJS.ProcessEnv => {
@@ -758,7 +797,7 @@ export function createRuntimeHost(options: {
       inputId,
       deliveryId: record.deliveryId,
       kind: busy ? "inbox_update" : "wake",
-      text: options.promptBuilder.buildInboxNotice({ busy, count: 1, deliveryId: record.deliveryId, target,
+      text: options.promptBuilder.buildInboxNotice({ busy, count: pendingCountForTarget(agent, target), deliveryId: record.deliveryId, target,
         ...(wakeReason ? { wakeReason } : {}) }),
       attempt,
     };
@@ -832,6 +871,73 @@ export function createRuntimeHost(options: {
       void retryPending(agent);
     }, delay);
     agent.deliveryRetryTimer.unref?.();
+  };
+  const pendingCountForTarget = (agent: ManagedAgent, target: string): number => {
+    if (agent.stateStore?.readNdjson) {
+      try {
+        let inboxCount = 0;
+        for (const row of agent.stateStore.readNdjson<Record<string, unknown>>("inbox")) {
+          try { if (targetKeyOfInboxEnvelope(row) === target) inboxCount += 1; }
+          catch { /* ignore malformed unrelated rows */ }
+        }
+        if (inboxCount > 0) return inboxCount;
+      } catch { /* fall back to delivery ledger */ }
+    }
+    let count = 0;
+    for (const record of agent.records.values()) {
+      if (record.target === target && isActiveDelivery(record.status)) count += 1;
+    }
+    return Math.max(1, count);
+  };
+  const hasInFlightForTarget = (agent: ManagedAgent, target: string): boolean => {
+    for (const record of agent.records.values()) {
+      if (record.target === target && isCoalesceableRecord(record) && record.status !== "consumed"
+        && (record.status === "submitting" || record.status === "accepted" || agent.inFlightDeliveryIds.has(record.deliveryId))) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const targetHasFutureBackoff = (agent: ManagedAgent, target: string): boolean => {
+    for (const record of agent.records.values()) {
+      if (record.target === target && isCoalesceableRecord(record)
+        && record.status === "pending" && !isRetryDue(record)) return true;
+    }
+    return false;
+  };
+  const clearCoalesceWindows = (agent: ManagedAgent): void => {
+    for (const window of agent.coalesceWindows.values()) turnEndRetryScheduler.clearTimeout(window.timer);
+    agent.coalesceWindows.clear();
+  };
+  const flushTargetCoalesce = async (agent: ManagedAgent, target: string): Promise<void> => {
+    if (agent.stopped || agent.disabledReason || (!agent.session && agent.retryTimer)) return;
+    reconcileExternalConsumption(agent);
+    if (hasInFlightForTarget(agent, target)) return;
+    const record = [...agent.records.values()].find((candidate) =>
+      candidate.target === target && isCoalesceableRecord(candidate) && candidate.status === "pending" && isRetryDue(candidate));
+    if (!record) {
+      schedulePendingRetry(agent);
+      return;
+    }
+    const busy = agent.busy || agent.submitting;
+    await (telemetry?.phase(record.messageId, "runtime.deliver", SpanKind.PRODUCER,
+      () => submit(agent, record, busy)) ?? submit(agent, record, busy));
+    reconcileAbsentCanonical(agent, agent.records.get(record.deliveryId) ?? record);
+  };
+  const scheduleTargetCoalesce = (agent: ManagedAgent, target: string, firstEnqueuedAt?: number): void => {
+    if (agent.stopped) return;
+    const nowMs = turnEndRetryScheduler.now();
+    const existing = agent.coalesceWindows.get(target);
+    if (existing) turnEndRetryScheduler.clearTimeout(existing.timer);
+    const origin = firstEnqueuedAt ?? existing?.firstEnqueuedAt ?? nowMs;
+    const remainingMax = Math.max(0, origin + coalesceMaxWaitMs - nowMs);
+    const delay = Math.min(coalesceDelayMs, remainingMax);
+    const timer = turnEndRetryScheduler.setTimeout(() => {
+      if (agent.coalesceWindows.get(target)?.timer === timer) agent.coalesceWindows.delete(target);
+      void flushTargetCoalesce(agent, target);
+    }, delay);
+    timer.unref?.();
+    agent.coalesceWindows.set(target, { timer, firstEnqueuedAt: origin });
   };
   const INBOX_UPDATE_PROMOTE_REASON = "accepted inbox_update promoted after Agent became idle";
   const isInboxUpdateKind = (kind: unknown): boolean => kind === "inbox_update" || kind === "inbox-update";
@@ -1059,21 +1165,26 @@ export function createRuntimeHost(options: {
   };
 
   const submit = async (agent: ManagedAgent, record: DeliveryRecord, busy: boolean): Promise<DeliveryReceipt> => {
-    const proactive = agent.piProactiveCompaction
-      && agent.piProactiveCompactionGeneration === agent.generation
-      && agent.piProactiveCompactionSession === agent.session
-      ? agent.piProactiveCompaction : null;
-    if (proactive) await proactive;
-    if (agent.adapter.id === "pi" && !busy && !agent.busy && !agent.turnInProgress && agent.session) {
-      const idleGate = proactivelyCompactPiAtIdle(agent, agent.session);
-      if (idleGate) await idleGate;
-    }
-    agent.submitting = true;
-    if (!busy) agent.busy = true; // Reserve the turn before prompt() can yield.
+    agent.inFlightDeliveryIds.add(record.deliveryId);
+    let triggerFollowup = false;
+    let submittingEntered = false;
     try {
+      const proactive = agent.piProactiveCompaction
+        && agent.piProactiveCompactionGeneration === agent.generation
+        && agent.piProactiveCompactionSession === agent.session
+        ? agent.piProactiveCompaction : null;
+      if (proactive) await proactive;
+      if (agent.adapter.id === "pi" && !busy && !agent.busy && !agent.turnInProgress && agent.session) {
+        const idleGate = proactivelyCompactPiAtIdle(agent, agent.session);
+        if (idleGate) await idleGate;
+      }
+      agent.submitting = true;
+      submittingEntered = true;
+      if (!busy) agent.busy = true; // Reserve the turn before prompt() can yield.
       const prepared = prepareRecordInput(agent, record, busy);
       if (prepared.status === "consumed") {
         if (!busy) agent.busy = false;
+        triggerFollowup = true;
         const consumedRecord = setRecord(agent, record, "consumed");
         emit({ type: "delivery", agentId: agent.config.agentId, deliveryId: consumedRecord.deliveryId,
           messageId: consumedRecord.messageId, status: "consumed" });
@@ -1081,12 +1192,15 @@ export function createRuntimeHost(options: {
       }
       if (prepared.status === "error") {
         if (!busy) agent.busy = false;
+        triggerFollowup = true;
         return quarantineRecord(agent, record, prepared.code);
       }
       const session = await ensureSession(agent);
+      delete record.retryNotBefore;
       const submittingRecord = setRecord(agent, record, "submitting");
       if (submittingRecord.status === "consumed") {
         if (!busy) agent.busy = false;
+        triggerFollowup = true;
         return { status: "accepted", deliveryId: record.deliveryId };
       }
       const result = await (busy ? session.busyInput(record.input) : session.prompt(record.input));
@@ -1100,9 +1214,11 @@ export function createRuntimeHost(options: {
       } else if (result.status === "deferred" && !busy && !agent.turnInProgress && !agent.watchdogTimer) {
         armWatchdog(agent, session, "init");
       }
-      return resultFor(agent, record, result);
+      const receipt = resultFor(agent, record, result);
+      if (receipt.status === "error") triggerFollowup = true;
+      return receipt;
     } catch (error) {
-      if (!busy) agent.busy = false;
+      if (submittingEntered && !busy) agent.busy = false;
       const reason = error instanceof Error ? error.message : String(error);
       if (record.errorCategory !== "context_window") {
         record.reason = reason;
@@ -1113,8 +1229,9 @@ export function createRuntimeHost(options: {
       emit({ type: "delivery", agentId: agent.config.agentId, deliveryId: record.deliveryId, messageId: record.messageId, status: "deferred", reason });
       return { status: "deferred", deliveryId: record.deliveryId, reason };
     } finally {
-      agent.submitting = false;
-      if (agent.retryAfterSubmit && !agent.stopped) {
+      if (submittingEntered) agent.submitting = false;
+      agent.inFlightDeliveryIds.delete(record.deliveryId);
+      if ((agent.retryAfterSubmit || triggerFollowup) && !agent.stopped) {
         agent.retryAfterSubmit = false;
         queueMicrotask(() => { void retryPending(agent); });
       }
@@ -1137,8 +1254,16 @@ export function createRuntimeHost(options: {
       const idleGate = proactivelyCompactPiAtIdle(agent, agent.session);
       if (idleGate) await idleGate;
     }
-    const record = [...agent.records.values()].find((candidate) =>
-      (candidate.status === "pending" && isRetryDue(candidate)) || candidate.status === "submitting");
+    const record = [...agent.records.values()].find((candidate) => {
+      if (candidate.status === "submitting") return true;
+      if (candidate.status !== "pending" || !isRetryDue(candidate)) return false;
+      if (isCoalesceableRecord(candidate) && candidate.target) {
+        if (agent.coalesceWindows.has(candidate.target)) return false;
+        if (hasInFlightForTarget(agent, candidate.target)) return false;
+        if (!candidate.reason && targetHasFutureBackoff(agent, candidate.target)) return false;
+      }
+      return true;
+    });
     if (record) await submit(agent, record, false);
     else schedulePendingRetry(agent);
     })();
@@ -1851,6 +1976,8 @@ export function createRuntimeHost(options: {
           if (previous.poller) clearInterval(previous.poller);
           if (previous.retryTimer) clearTimeout(previous.retryTimer);
           if (previous.deliveryRetryTimer) turnEndRetryScheduler.clearTimeout(previous.deliveryRetryTimer);
+          const previousCoalesceWindows = [...previous.coalesceWindows.entries()];
+          clearCoalesceWindows(previous);
           if (previous.stabilityTimer) clearTimeout(previous.stabilityTimer);
           clearWatchdog(previous);
           previous.activeToolIds.clear();
@@ -1864,6 +1991,7 @@ export function createRuntimeHost(options: {
           const candidate: ManagedAgent = {
             ...previous, config, adapter, session, launchId: crypto.randomUUID(), busy: false, submitting: false,
             starting: null, retryAfterSubmit: false, generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null,
+            coalesceWindows: new Map(), inFlightDeliveryIds: new Set(),
             recreateAttempts: 0, stabilityTimer: null, recreateReason: null,
             watchdogTimer: null, watchdogEpoch: 0, watchdogLastProgressAt: 0, watchdogCanceling: false,
             activeToolIds: new Set(), anonToolSeq: 0, stopped: false,
@@ -1884,6 +2012,7 @@ export function createRuntimeHost(options: {
           }
           candidate.poller = setInterval(() => reconcileExternalConsumption(candidate), 250);
           candidate.poller.unref?.();
+          for (const [target, window] of previousCoalesceWindows) scheduleTargetCoalesce(candidate, target, window.firstEnqueuedAt);
           if (!candidate.authFailureActive) {
             emit({ type: "agent-status", agentId: config.agentId, status: "active", readiness: candidate.readiness ?? readiness });
           }
@@ -1995,6 +2124,7 @@ export function createRuntimeHost(options: {
           rearmed.push(record.deliveryId);
         }
         clearDeliveryRetryTimer(agent);
+        clearCoalesceWindows(agent);
         agent.generation += 1;
         agent.launchId = crypto.randomUUID();
         agent.config.sessionId = null;
@@ -2228,6 +2358,7 @@ export function createRuntimeHost(options: {
           records: new Map(persisted.records.map((record) => [record.deliveryId, record])),
           byMessage: new Map(persisted.records.map((record) => [record.messageId, record.deliveryId])),
           generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null, recreateAttempts: 0,
+          coalesceWindows: new Map(), inFlightDeliveryIds: new Set(),
           stabilityTimer: null, recreateReason: null, watchdogTimer: null, watchdogEpoch: 0, watchdogLastProgressAt: 0,
           watchdogCanceling: false, activeToolIds: new Set(), anonToolSeq: 0,
           stopped: false, disabledReason: null,
@@ -2352,16 +2483,38 @@ export function createRuntimeHost(options: {
       const deliveryId = crypto.randomUUID();
       const busy = agent.busy || agent.submitting;
       const wakeReason = typeof envelope.wake_reason === "string" ? envelope.wake_reason : undefined;
+      const coalesceable = isCoalesceableInbound(target, messageId, envelope.kind);
       const input: RuntimeInput = { inputId: deliveryId, deliveryId, kind: busy ? "inbox_update" : "wake",
         text: options.promptBuilder.buildInboxNotice({ busy, count: 1, deliveryId, target,
           ...(wakeReason ? { wakeReason } : {}) }), attempt: 0 };
       const record: DeliveryRecord = { deliveryId, messageId, status: "pending", input, target,
-        ...(wakeReason ? { wakeReason } : {}), updatedAt: now() };
+        ...(wakeReason ? { wakeReason } : {}), ...(!coalesceable ? { coalesceable: false } : {}), updatedAt: now() };
       agent.records.set(deliveryId, record); agent.byMessage.set(messageId, deliveryId); persist(agent);
       if (agent.disabledReason) {
         reconcileAbsentCanonical(agent, record);
         telemetry?.delivery(agentId, messageId, "deferred");
         return { status: "deferred", deliveryId, reason: agent.disabledReason };
+      }
+      if (coalesceable) {
+        if (hasInFlightForTarget(agent, target)) {
+          reconcileAbsentCanonical(agent, record);
+          const current = agent.records.get(deliveryId) ?? record;
+          if (current.status === "consumed") return { status: "accepted", deliveryId };
+          const reason = "coalesced into in-flight target notification";
+          emit({ type: "delivery", agentId, deliveryId, messageId, status: "deferred", reason });
+          return { status: "deferred", deliveryId, reason };
+        }
+        if (coalesceDelayMs > 0) {
+          reconcileAbsentCanonical(agent, record);
+          const current = agent.records.get(deliveryId) ?? record;
+          if (current.status === "consumed") return { status: "accepted", deliveryId };
+          const hadWindow = agent.coalesceWindows.has(target);
+          const reason = "notification debounced for target";
+          scheduleTargetCoalesce(agent, target);
+          // Keep the lead message's OTel trace open until the debounce timer flushes it.
+          emit({ type: "delivery", agentId, deliveryId, messageId, status: "deferred", reason }, hadWindow);
+          return { status: "deferred", deliveryId, reason };
+        }
       }
       const receipt = await (telemetry?.phase(messageId, "runtime.deliver", SpanKind.PRODUCER,
         () => submit(agent, record, busy)) ?? submit(agent, record, busy));
@@ -2375,6 +2528,7 @@ export function createRuntimeHost(options: {
       if (agent.poller) clearInterval(agent.poller);
       if (agent.retryTimer) clearTimeout(agent.retryTimer);
       clearDeliveryRetryTimer(agent);
+      clearCoalesceWindows(agent);
       if (agent.stabilityTimer) clearTimeout(agent.stabilityTimer);
       clearWatchdog(agent);
       agent.activeToolIds.clear();

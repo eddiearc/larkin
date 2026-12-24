@@ -80,6 +80,8 @@ export async function discoverRuntimeModelDirectory(input: RuntimeModelDirectory
       })),
     ];
   }
+  // The Orca bot chooses its own agent and model inside Orca; Larkin only knows "default".
+  if (input.runtime === "orca") return [{ id: "default", label: "default (Orca bot setting)" }];
   throw new Error(`未知 runtime：${input.runtime}`);
 }
 

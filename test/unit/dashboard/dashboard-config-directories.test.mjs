@@ -64,7 +64,7 @@ async function get(controller, pathname, headers = { host: "localhost:9996", "x-
   return { handled, ...response.value() };
 }
 
-async function patch(controller, body) {
+async function patch(controller, body, pathname = "/api/config", headers = {}) {
   const request = Readable.from([JSON.stringify(body)]);
   request.method = "PATCH";
   request.headers = {
@@ -72,9 +72,10 @@ async function patch(controller, body) {
     origin: "http://localhost:9996",
     "content-type": "application/json",
     "x-larkin-csrf": "test",
+    ...headers,
   };
   const response = captureResponse();
-  const handled = await controller.handle(request, response.res, new URL("/api/config", "http://localhost"));
+  const handled = await controller.handle(request, response.res, new URL(pathname, "http://localhost"));
   return { handled, ...response.value() };
 }
 
@@ -467,7 +468,7 @@ test("GET /api/config lists four runtimes and /api/models/builtin-pi is unhandle
     assert.equal(projected.status, 200);
     assert.equal(projected.body.agents[0].runtime, "pi");
     assert.equal(projected.body.agents[0].runtimeOption, "pi");
-    assert.deepEqual(projected.body.runtimeOptions, ["codex", "claude", "pi", "cursor", "antigravity"]);
+    assert.deepEqual(projected.body.runtimeOptions, ["codex", "claude", "pi", "cursor", "antigravity", "orca"]);
     assert.equal(Object.hasOwn(projected.body.runtimeModels, "builtin-pi"), false);
     assert.ok(Object.hasOwn(projected.body.runtimeModels, "pi"));
     calls.length = 0;
@@ -648,7 +649,10 @@ test("every runtime the Dashboard offers has a model directory endpoint", async 
   for (const runtime of runtimeOptions) {
     const response = await get(controller, `/api/models/${runtime}?agent=${APP}`);
     assert.equal(response.handled, true, runtime);
-    assert.deepEqual(response.body.models, [{ id: "default", label: `default: ${runtime}` }]);
+    // Orca has no local catalog to discover: the bot chooses its model inside Orca.
+    assert.deepEqual(response.body.models, runtime === "orca"
+      ? [{ id: "default", label: "default (Orca bot setting)", verified: "dynamic" }]
+      : [{ id: "default", label: `default: ${runtime}` }]);
   }
 });
 
@@ -791,4 +795,159 @@ test("a request from a page that predates the dashboard is told to reload, not g
     { error: "没找到配置 /x/config.json，先跑 larkin setup" }, "a message written for people is shown as is");
   assert.deepEqual(dashboardError(new Error("EACCES: permission denied"), "保存失败").body,
     { error: "保存失败：EACCES: permission denied" }, "an unexpected failure keeps its reason");
+});
+
+test("Orca dashboard endpoints enforce CSRF/same-origin, list bots/models with caching, bind bot before runtime switch, and pass through bot set without writing config", async () => {
+  const { createDashboardConfigController, createOrcaDirectoryResolver } = await import(`${CONTROLLER}?orca-dash=${Date.now()}`);
+  const f = fixture();
+  onTestFinished(() => fs.rmSync(f.root, { recursive: true, force: true }));
+  const HOME_CHAT = "00000000-1111-4222-8333-444444444444";
+  const OTHER_CHAT = "11111111-2222-4333-8444-555555555555";
+  const calls = [];
+  let now = 10_000;
+  const okJson = (result) => ({ status: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" });
+  const orcaDirectoryResolver = createOrcaDirectoryResolver({
+    now: () => now,
+    runOrca: async (_command, args) => {
+      calls.push([...args]);
+      if (args[0] === "bot" && args[1] === "list") {
+        return okJson({
+          bots: [
+            { id: "b1", name: "HelperBot", agent: "antigravity", paused: false, launch: { options: { effort: "medium" } }, chats: { count: 2, home: true } },
+          ],
+        });
+      }
+      if (args[0] === "bot" && args[1] === "chats") {
+        return okJson({
+          bot: "HelperBot",
+          chats: [
+            { id: HOME_CHAT, title: "Home", home: true, closed: false },
+            { id: OTHER_CHAT, title: "Ops", home: false, closed: false },
+          ],
+        });
+      }
+      if (args[0] === "agent" && args[1] === "installed") {
+        return okJson({ agents: [{ id: "antigravity", name: "Antigravity", default: false }, { id: "codex", name: "Codex", default: true }] });
+      }
+      if (args[0] === "agent" && args[1] === "models") {
+        const agent = args[args.indexOf("--agent") + 1];
+        return okJson({
+          agent,
+          origin: "probe",
+          models: [{ id: `${agent}-pro`, label: `${agent} Pro`, isDefault: true, efforts: [{ value: "low" }, { value: "high" }], defaultEffort: "high" }],
+        });
+      }
+      if (args[0] === "bot" && args[1] === "set") {
+        return okJson({
+          bot: {
+            id: "b1",
+            name: "HelperBot",
+            agent: "codex",
+            paused: false,
+            launch: { model: "codex-pro", options: { effort: "high" } },
+          },
+        });
+      }
+      return { status: 1, stdout: "", stderr: "unexpected" };
+    },
+  });
+  const controller = createDashboardConfigController({
+    csrfCapability: "test",
+    env: f.env,
+    orcaDirectoryResolver,
+    probeRuntimeReadiness: async ({ runtime }) => ({ runtime, state: "ready" }),
+  });
+
+  // Private-read & write CSRF/origin guards
+  assert.equal((await get(controller, "/api/orca/bots", { host: "localhost:9996" })).status, 403);
+  assert.equal((await get(controller, "/api/orca/models?agent=codex", { host: "evil.example", "x-larkin-csrf": "test" })).status, 403);
+  assert.equal((await patch(controller, { bot: "HelperBot", agent: "codex" }, "/api/orca/bot", { origin: "https://evil.example" })).status, 403);
+  assert.equal(calls.length, 0);
+
+  // List bots + installed agents + open chats
+  const botsResp = await get(controller, "/api/orca/bots");
+  assert.equal(botsResp.status, 200);
+  assert.equal(botsResp.body.available, true);
+  assert.equal(botsResp.body.bots[0].name, "HelperBot");
+  assert.equal(botsResp.body.bots[0].effort, "medium");
+  assert.deepEqual(botsResp.body.bots[0].chats.map((c) => c.id), [HOME_CHAT, OTHER_CHAT]);
+  assert.deepEqual(botsResp.body.agents.map((a) => a.id), ["antigravity", "codex"]);
+
+  // Models endpoint caches for 5 minutes and rejects invalid agent ids
+  assert.equal((await get(controller, "/api/orca/models?agent=--bad")).status, 400);
+  const models1 = await get(controller, "/api/orca/models?agent=codex");
+  const models2 = await get(controller, "/api/orca/models?agent=codex");
+  assert.equal(models1.status, 200);
+  assert.equal(models1.body.available, true);
+  assert.deepEqual(models1.body.models.map((m) => m.id), ["default", "codex-pro"]);
+  assert.deepEqual(models2.body, models1.body);
+  assert.equal(calls.filter((c) => c[1] === "models").length, 1, "model catalog is cached within TTL");
+
+  // Bind Orca bot before switching runtime to orca
+  const bound = await patch(controller, { operation: "set-agent-orca", agentId: APP, bot: "HelperBot" });
+  assert.equal(bound.status, 200, JSON.stringify(bound.body));
+  assert.deepEqual(bound.body.orca, { bot: "HelperBot", chat: HOME_CHAT });
+  const switched = await patch(controller, { operation: "set-agent-runtime", agentId: APP, runtime: "orca", model: "default" });
+  assert.equal(switched.status, 200, JSON.stringify(switched.body));
+  const storedAfterSwitch = JSON.parse(fs.readFileSync(path.join(f.root, "config.json"), "utf8"));
+  assert.deepEqual(storedAfterSwitch.agents[APP].orca, { bot: "HelperBot", chat: HOME_CHAT });
+  assert.equal(storedAfterSwitch.agents[APP].runtime, "orca");
+
+  // Rebind to secondary chat with orca_session_id: prefix
+  const rebound = await patch(controller, { operation: "set-agent-orca", agentId: APP, bot: "HelperBot", chat: `orca_session_id:${OTHER_CHAT}` });
+  assert.equal(rebound.status, 200);
+  assert.equal(rebound.body.orca.chat, OTHER_CHAT);
+
+  // PATCH /api/orca/bot passes through to `orca bot set` without modifying config.json
+  const configBeforeBotSet = fs.readFileSync(path.join(f.root, "config.json"), "utf8");
+  const badKey = await patch(controller, { bot: "HelperBot", agent: "codex", extra: 1 }, "/api/orca/bot");
+  assert.equal(badKey.status, 400);
+  const updated = await patch(controller, { bot: "HelperBot", agent: "codex", model: "codex-pro", effort: "high" }, "/api/orca/bot");
+  assert.equal(updated.status, 200, JSON.stringify(updated.body));
+  assert.equal(updated.body.ok, true);
+  assert.equal(updated.body.bot.agent, "codex");
+  assert.equal(updated.body.bot.model, "codex-pro");
+  assert.equal(updated.body.bot.effort, "high");
+  assert.equal(fs.readFileSync(path.join(f.root, "config.json"), "utf8"), configBeforeBotSet,
+    "Orca bot agent/model/effort must not be duplicated into Larkin config.json");
+  assert.deepEqual(calls.at(-1), ["bot", "set", "--bot", "HelperBot", "--agent", "codex", "--model", "codex-pro", "--effort", "high", "--json"]);
+});
+
+test("Orca dashboard endpoints degrade gracefully when Orca is not installed or not running", async () => {
+  const { createDashboardConfigController, createOrcaDirectoryResolver } = await import(`${CONTROLLER}?orca-offline=${Date.now()}`);
+  const f = fixture();
+  onTestFinished(() => fs.rmSync(f.root, { recursive: true, force: true }));
+
+  const missingController = createDashboardConfigController({
+    csrfCapability: "test",
+    env: f.env,
+    orcaDirectoryResolver: createOrcaDirectoryResolver({ resolveExecutable: () => null }),
+  });
+  const missingBots = await get(missingController, "/api/orca/bots");
+  assert.equal(missingBots.status, 200);
+  assert.equal(missingBots.body.available, false);
+  assert.equal(missingBots.body.reason, "missing");
+  assert.match(missingBots.body.message, /未安装 Orca/);
+  const missingModels = await get(missingController, "/api/orca/models?agent=codex");
+  assert.equal(missingModels.status, 200);
+  assert.equal(missingModels.body.available, false);
+  assert.equal(missingModels.body.reason, "missing");
+
+  const offlineController = createDashboardConfigController({
+    csrfCapability: "test",
+    env: f.env,
+    orcaDirectoryResolver: createOrcaDirectoryResolver({
+      runOrca: async () => ({ status: 1, stdout: "", stderr: "connection refused" }),
+    }),
+  });
+  const offlineBots = await get(offlineController, "/api/orca/bots");
+  assert.equal(offlineBots.status, 200);
+  assert.equal(offlineBots.body.available, false);
+  assert.equal(offlineBots.body.reason, "unreachable");
+  assert.match(offlineBots.body.message, /连不上本机 Orca/);
+  const offlineModels = await get(offlineController, "/api/orca/models?agent=antigravity");
+  assert.equal(offlineModels.status, 200);
+  assert.equal(offlineModels.body.available, false);
+  assert.equal(offlineModels.body.reason, "unavailable");
+  assert.match(offlineModels.body.message, /暂时无法读取 Orca 智能体 antigravity 的模型列表/);
 });

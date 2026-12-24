@@ -1042,4 +1042,233 @@ describe("Agent-centric dashboard workbench", () => {
       expect(feedback).toHaveTextContent(/Install Claude Code/);
     } finally { agents[1].runtimeReadiness = prior; }
   });
+
+  it("lets the user switch to Orca, bind a local Orca Bot before switching runtime, and update its agent/model/effort", async () => {
+    const HOME_CHAT = "00000000-1111-4222-8333-444444444444";
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    let boundOrca: { bot: string; chat: string } | null = null;
+    let currentRuntime: "codex" | "orca" = "codex";
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method || "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (method !== "GET") calls.push({ url: url.pathname, method, body });
+      if (url.pathname === "/api/status") return ok(status);
+      if (url.pathname === "/api/config" && method === "GET") {
+        const value = config(url.searchParams.get("agent") || undefined);
+        value.runtimeOptions = ["codex", "claude", "pi", "orca"] as unknown as typeof value.runtimeOptions;
+        value.agents[0].runtime = currentRuntime;
+        value.agents[0].runtimeOption = currentRuntime as "codex";
+        (value.agents[0] as Record<string, unknown>).orca = boundOrca;
+        return ok(value);
+      }
+      if (url.pathname === "/api/models/codex") return ok({ models: [{ id: "default", label: "default: gpt-5.6-sol" }] });
+      if (url.pathname === "/api/orca/bots") {
+        return ok({
+          available: true,
+          bots: [
+            {
+              id: "bot-1",
+              name: "HelperBot",
+              agent: "antigravity",
+              model: null,
+              effort: "medium",
+              paused: false,
+              hasHomeChat: true,
+              chatCount: 1,
+              chats: [{ id: HOME_CHAT, title: "Home", home: true, closed: false }],
+            },
+          ],
+          agents: [
+            { id: "antigravity", name: "Antigravity", isDefault: false },
+            { id: "codex", name: "Codex", isDefault: true },
+          ],
+        });
+      }
+      if (url.pathname === "/api/orca/models") {
+        const agent = url.searchParams.get("agent");
+        if (agent === "antigravity") {
+          return ok({
+            available: true,
+            agent: "antigravity",
+            models: [
+              { id: "default", label: "default: Gemini Neon", supportedReasoningEfforts: ["low", "medium", "high"] },
+              { id: "gemini-4-neon", label: "Gemini Neon", supportedReasoningEfforts: ["low", "medium", "high"] },
+            ],
+          });
+        }
+        if (agent === "codex") {
+          return ok({
+            available: true,
+            agent: "codex",
+            models: [
+              { id: "default", label: "default: GPT-6 Astra", supportedReasoningEfforts: ["low", "high"] },
+              { id: "gpt-6-astra", label: "GPT-6 Astra", supportedReasoningEfforts: ["low", "high"] },
+            ],
+          });
+        }
+      }
+      if (url.pathname === "/api/config" && method === "PATCH") {
+        if (body.operation === "set-agent-orca") boundOrca = { bot: body.bot, chat: HOME_CHAT };
+        if (body.operation === "set-agent-runtime") currentRuntime = body.runtime;
+        return ok({ revision: "sha256:orca", applyState: "saved_not_applied" });
+      }
+      if (url.pathname === "/api/orca/bot" && method === "PATCH") {
+        return ok({
+          ok: true,
+          bot: {
+            id: "bot-1",
+            name: "HelperBot",
+            agent: body.agent || "codex",
+            model: body.model || null,
+            effort: body.effort || null,
+            paused: false,
+            hasHomeChat: true,
+            chatCount: 1,
+            chats: [],
+          },
+        });
+      }
+      if (url.pathname === "/api/config/apply" && method === "POST") {
+        return ok({ ok: true, agentId: "cli_AgentB2", applyState: "applied" });
+      }
+      throw new Error(`unexpected request ${method} ${url}`);
+    }));
+
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "Builder" });
+    await userEvent.selectOptions(await screen.findByLabelText("Runtime"), "orca");
+    const botSelect = await screen.findByLabelText("Orca Bot");
+    await waitFor(() => expect(botSelect).toBeEnabled());
+    await userEvent.selectOptions(botSelect, "HelperBot");
+
+    const agentSelect = await screen.findByLabelText("Orca 智能体");
+    expect(agentSelect).toHaveValue("antigravity");
+    await waitFor(() => expect(screen.getByLabelText("Orca 模型")).toBeEnabled());
+    expect(screen.getByLabelText("Orca 思考档位")).toHaveValue("medium");
+
+    // Switching Orca agent resets model & effort to default and loads the new agent's models
+    await userEvent.selectOptions(agentSelect, "codex");
+    await waitFor(() => expect(screen.getByRole("option", { name: "GPT-6 Astra" })).toBeInTheDocument());
+    expect(screen.getByLabelText("Orca 模型")).toHaveValue("default");
+    expect(screen.getByLabelText("Orca 思考档位")).toHaveValue("default");
+
+    await userEvent.selectOptions(screen.getByLabelText("Orca 模型"), "gpt-6-astra");
+    await userEvent.selectOptions(screen.getByLabelText("Orca 思考档位"), "high");
+
+    await userEvent.click(screen.getByRole("button", { name: "保存并应用" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("配置已保存并应用"));
+    expect(calls).toEqual([
+      { url: "/api/config", method: "PATCH", body: { operation: "set-agent-orca", agentId: "cli_AgentB2", bot: "HelperBot" } },
+      { url: "/api/config", method: "PATCH", body: { operation: "set-agent-runtime", agentId: "cli_AgentB2", runtime: "orca", model: "default" } },
+      { url: "/api/orca/bot", method: "PATCH", body: { bot: "HelperBot", agent: "codex", model: "gpt-6-astra", effort: "high" } },
+      { url: "/api/config/apply", method: "POST", body: { agentId: "cli_AgentB2" } },
+    ]);
+  });
+
+  it("updates only the Orca Bot settings via PATCH /api/orca/bot without touching Larkin config when binding is unchanged", async () => {
+    const HOME_CHAT = "00000000-1111-4222-8333-444444444444";
+    const calls: Array<{ url: string; method: string; body?: unknown }> = [];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://localhost");
+      const method = init?.method || "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (method !== "GET") calls.push({ url: url.pathname, method, body });
+      if (url.pathname === "/api/status") return ok(status);
+      if (url.pathname === "/api/config") {
+        const value = config(url.searchParams.get("agent") || undefined);
+        value.runtimeOptions = ["codex", "claude", "pi", "orca"] as unknown as typeof value.runtimeOptions;
+        value.agents[0].runtime = "orca";
+        value.agents[0].runtimeOption = "orca" as unknown as "codex";
+        value.agents[0].model = "default";
+        value.agents[0].apply.applyState = "applied";
+        (value.agents[0] as Record<string, unknown>).orca = { bot: "HelperBot", chat: HOME_CHAT };
+        return ok(value);
+      }
+      if (url.pathname === "/api/orca/bots") {
+        return ok({
+          available: true,
+          bots: [{
+            id: "bot-1",
+            name: "HelperBot",
+            agent: "antigravity",
+            model: "gemini-4-neon",
+            effort: "low",
+            paused: false,
+            hasHomeChat: true,
+            chatCount: 1,
+            chats: [{ id: HOME_CHAT, title: "Home", home: true, closed: false }],
+          }],
+          agents: [{ id: "antigravity", name: "Antigravity", isDefault: false }],
+        });
+      }
+      if (url.pathname === "/api/orca/models") {
+        return ok({
+          available: true,
+          agent: "antigravity",
+          models: [
+            { id: "default", label: "default: Gemini Neon", supportedReasoningEfforts: ["low", "high"] },
+            { id: "gemini-4-neon", label: "Gemini Neon", supportedReasoningEfforts: ["low", "high"] },
+          ],
+        });
+      }
+      if (url.pathname === "/api/orca/bot" && method === "PATCH") {
+        return ok({
+          ok: true,
+          bot: {
+            id: "bot-1",
+            name: "HelperBot",
+            agent: "antigravity",
+            model: "gemini-4-neon",
+            effort: "high",
+            paused: false,
+            hasHomeChat: true,
+            chatCount: 1,
+            chats: [],
+          },
+        });
+      }
+      throw new Error(`unexpected request ${method} ${url}`);
+    }));
+
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "Builder" });
+    expect(await screen.findByText(/当前绑定：HelperBot/)).toBeVisible();
+    const effortSelect = await screen.findByLabelText("Orca 思考档位");
+    await waitFor(() => expect(effortSelect).toBeEnabled());
+    await userEvent.selectOptions(effortSelect, "high");
+    await userEvent.click(screen.getByRole("button", { name: "保存 Orca Bot 配置" }));
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("已更新 Orca Bot 配置"));
+    expect(calls).toEqual([
+      { url: "/api/orca/bot", method: "PATCH", body: { bot: "HelperBot", effort: "high" } },
+    ]);
+  });
+
+  it("shows clear Chinese guidance when Orca is offline and recovers on refresh", async () => {
+    let online = false;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/api/status") return ok(status);
+      if (url.pathname === "/api/config") {
+        const value = config(url.searchParams.get("agent") || undefined);
+        value.runtimeOptions = ["codex", "claude", "pi", "orca"] as unknown as typeof value.runtimeOptions;
+        return ok(value);
+      }
+      if (url.pathname === "/api/models/codex") return ok({ models: [{ id: "default", label: "default" }] });
+      if (url.pathname === "/api/orca/bots") {
+        return online
+          ? ok({ available: true, bots: [], agents: [] })
+          : ok({ available: false, reason: "unreachable", message: "连不上本机 Orca：请先打开 Orca 应用后再重试。", bots: [], agents: [] });
+      }
+      throw new Error(`unexpected request ${url}`);
+    }));
+
+    render(<App />);
+    await screen.findByRole("heading", { level: 1, name: "Builder" });
+    await userEvent.selectOptions(await screen.findByLabelText("Runtime"), "orca");
+    expect(await screen.findByText(/连不上本机 Orca/)).toBeVisible();
+    online = true;
+    await userEvent.click(screen.getByRole("button", { name: /刷新 Orca 状态/ }));
+    expect(await screen.findByText(/本机 Orca 还没有可用的 Bot/)).toBeVisible();
+  });
 });

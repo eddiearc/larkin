@@ -52,7 +52,15 @@ export interface StoredAgent {
   mentionPolicy?: MentionPolicy;
   chatMentionPolicies?: Record<string, MentionPolicy>;
   inboxAudit?: InboxAuditSettings;
+  /** Orca runtime binding: the Orca bot and the chat (its Orca session id) that Larkin wakes. */
+  orca?: OrcaAgentSettings;
   createdAt?: string;
+}
+
+/** `chat` is the bare Orca session id of the bot chat, as `orca bot chats` lists it. Neither field is a secret. */
+export interface OrcaAgentSettings {
+  bot: string;
+  chat: string;
 }
 
 export interface HydratedAgent extends StoredAgent {
@@ -99,7 +107,8 @@ export type ConfigMutation =
   | { kind: "set-agent-model"; agentId: string; model: string }
   | { kind: "set-agent-effort"; agentId: string; effort: string | null }
   | { kind: "set-agent-sandbox"; agentId: string; value: AgentSandbox }
-  | { kind: "set-agent-fast-mode"; agentId: string; value: boolean };
+  | { kind: "set-agent-fast-mode"; agentId: string; value: boolean }
+  | { kind: "set-agent-orca"; agentId: string; bot: string; chat: string };
 
 export type ConfigAuthority = { kind: "user" } | { kind: "agent"; agentId: string };
 export interface ConfigMutationResult {
@@ -119,7 +128,10 @@ const TOP_FIELDS_V3 = new Set(["version", "serverId", "activeAgent", "agents"]);
 const TOP_FIELDS_V4 = new Set(["version", "serverId", "mentionPolicy", "activeAgent", "agents"]);
 const OPTIONAL_TOP_FIELDS_V4 = new Set(["inboxAudit", "replyMode"]);
 const AGENT_FIELDS_V3 = new Set(["runtime", "model", "effort", "noMentionChats", "createdAt"]);
-const AGENT_FIELDS_V4 = new Set(["runtime", "model", "effort", "sandbox", "fastMode", "replyMode", "mentionPolicy", "chatMentionPolicies", "inboxAudit", "createdAt"]);
+const AGENT_FIELDS_V4 = new Set(["runtime", "model", "effort", "sandbox", "fastMode", "replyMode", "mentionPolicy", "chatMentionPolicies", "inboxAudit", "orca", "createdAt"]);
+const ORCA_FIELDS = new Set(["bot", "chat"]);
+const ORCA_CHAT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
+const ORCA_CARD_REPLY_REASON = "orca runtime 只支持 cli 回复模式（Orca bot 用 larkin im 命令回复，Larkin 无法把它的输出流进卡片）";
 const LEGACY_AGENT_FIELDS = new Set(["piDistribution", "runtimeOption", "processingEye"]);
 const INBOX_AUDIT_FIELDS = new Set(["enabled", "intervalMs"]);
 const APP_ID = /^cli_[A-Za-z0-9]+$/;
@@ -193,6 +205,27 @@ function assertPolicy(value: unknown, label: string): asserts value is MentionPo
 
 function assertReplyMode(value: unknown, label: string): asserts value is ReplyMode {
   if (value !== "card" && value !== "cli") throw new Error(`${label} 只允许 card/cli`);
+}
+
+/**
+ * The single write-time card guard (setup and every mutation, whichever one changed
+ * runtime or reply mode): an orca Agent must reply through cli. Loading stays lenient.
+ */
+function assertOrcaAgentsUseCliReplyMode(config: HydratedConfig): void {
+  const offenders = Object.entries(config.agents).filter(([, agent]) => agent.runtime === "orca" && agent.replyMode === "card");
+  if (offenders.length) throw new Error(`${ORCA_CARD_REPLY_REASON}；回复模式会是 card 的 orca Agent：${offenders.map(([agentId]) => agentId).join(", ")}，先把它们设为 cli 或换 runtime`);
+}
+
+function parseStoredOrca(value: unknown, label: string): OrcaAgentSettings {
+  if (!isPlainObject(value)) throw new Error(`${label} 必须是普通 object`);
+  assertAllowedFields(value, ORCA_FIELDS, label);
+  if (typeof value.bot !== "string" || !value.bot.trim() || value.bot.length > 128 || /[\u0000-\u001f\u007f]/.test(value.bot)) {
+    throw new Error(`${label}.bot 必须是 1–128 个字符的单行 Orca bot 名`);
+  }
+  if (typeof value.chat !== "string" || !ORCA_CHAT_ID.test(value.chat)) {
+    throw new Error(`${label}.chat 格式无效（应为 orca bot chats 列出的对话 id）`);
+  }
+  return { bot: value.bot, chat: value.chat };
 }
 
 export function assertInboxAuditInterval(value: unknown, label = "inbox-audit interval"): asserts value is number {
@@ -352,6 +385,7 @@ function validateStoredAgent(key: string, agent: unknown, version: 3 | 4): asser
   if (version === 4 && Object.hasOwn(agent, "replyMode")) assertReplyMode(agent.replyMode, `Agent ${key}.replyMode`);
   if (version === 4 && Object.hasOwn(agent, "mentionPolicy")) assertPolicy(agent.mentionPolicy, `Agent ${key}.mentionPolicy`);
   if (version === 4 && Object.hasOwn(agent, "inboxAudit")) parseStoredInboxAudit(agent.inboxAudit, `Agent ${key}.inboxAudit`);
+  if (version === 4 && Object.hasOwn(agent, "orca")) parseStoredOrca(agent.orca, `Agent ${key}.orca`);
   if (version === 4 && Object.hasOwn(agent, "chatMentionPolicies")) {
     if (!isPlainObject(agent.chatMentionPolicies)) throw new Error(`Agent ${key}.chatMentionPolicies 必须是普通 object`);
     for (const [chatId, policy] of Object.entries(agent.chatMentionPolicies)) {
@@ -380,6 +414,7 @@ function hydratedStoredAgent(key: string, agent: Obj, version: 3 | 4): StoredAge
     ...(version === 4 && (agent.replyMode === "card" || agent.replyMode === "cli") ? { replyMode: agent.replyMode } : {}),
     ...(version === 4 && (agent.mentionPolicy === "require" || agent.mentionPolicy === "free") ? { mentionPolicy: agent.mentionPolicy } : {}),
     ...(version === 4 && Object.hasOwn(agent, "inboxAudit") ? { inboxAudit: parseStoredInboxAudit(agent.inboxAudit, `Agent ${key}.inboxAudit`) } : {}),
+    ...(version === 4 && Object.hasOwn(agent, "orca") ? { orca: parseStoredOrca(agent.orca, `Agent ${key}.orca`) } : {}),
     ...(Object.keys(chatMentionPolicies).length ? { chatMentionPolicies, noMentionChats: Object.entries(chatMentionPolicies).filter(([, policy]) => policy === "free").map(([chatId]) => chatId) } : {}),
     ...(typeof agent.createdAt === "string" ? { createdAt: agent.createdAt } : {}),
   };
@@ -398,6 +433,7 @@ export function hydrateAgent(key: string, agent: StoredAgent & { noMentionChats?
     ...(agent.replyMode ? { replyMode: agent.replyMode, agentReplyMode: agent.replyMode } : {}),
     ...(agent.mentionPolicy ? { mentionPolicy: agent.mentionPolicy } : {}),
     ...(agent.inboxAudit ? { inboxAudit: { ...agent.inboxAudit } } : {}),
+    ...(agent.orca ? { orca: { ...agent.orca } } : {}),
     ...(agent.chatMentionPolicies ? { chatMentionPolicies: { ...agent.chatMentionPolicies } } : {}),
     ...(agent.noMentionChats ? { noMentionChats: [...agent.noMentionChats] } : {}),
     ...(agent.createdAt ? { createdAt: agent.createdAt } : {}),
@@ -645,6 +681,7 @@ export function toStored(config: HydratedConfig): {
     if (agent.inboxAudit && (agent.inboxAudit.enabled !== undefined || agent.inboxAudit.intervalMs !== undefined)) {
       stored.inboxAudit = { ...agent.inboxAudit };
     }
+    if (agent.orca) stored.orca = { bot: agent.orca.bot, chat: agent.orca.chat };
     if (typeof agent.createdAt === "string" && agent.createdAt) stored.createdAt = agent.createdAt;
     out.agents[key] = stored;
   }
@@ -708,6 +745,8 @@ function agentSignature(config: HydratedConfig, agentId: string): string {
     ...(agent.agentReplyMode ? { agentReplyMode: agent.agentReplyMode } : config.replyMode ? { globalReplyMode: config.replyMode } : {}),
     ...(agent.sandbox && agent.sandbox !== DEFAULT_AGENT_SANDBOX ? { sandbox: agent.sandbox } : {}),
     ...(agent.fastMode ? { fastMode: true } : {}),
+    // The bot name decides which Orca bot a live session wakes and whose SOUL.md it owns.
+    ...(agent.orca ? { orca: { bot: agent.orca.bot, chat: agent.orca.chat } } : {}),
   }));
 }
 
@@ -831,6 +870,8 @@ function assertAuthority(authority: ConfigAuthority, mutation: ConfigMutation): 
   if (authority.kind === "agent" && !APP_ID.test(authority.agentId)) throw new Error("Runtime Agent authority 格式无效");
   // An Agent must not be able to loosen its own sandbox; only the user may change it.
   if (authority.kind === "agent" && mutation.kind === "set-agent-sandbox") throw new Error("沙箱只能由用户在 dashboard 或终端修改，Agent 不能自己改");
+  // Rebinding which Orca bot chat receives this Agent's wakes is an owner decision.
+  if (authority.kind === "agent" && mutation.kind === "set-agent-orca") throw new Error("Orca bot 绑定只能由用户在终端修改，Agent 不能自己改");
 }
 
 function applyMutation(config: HydratedConfig, mutation: ConfigMutation): { scope: "global" | "agent" | "chat"; agentId?: string; runtimeChange: boolean; affectedAgentIds: string[] } {
@@ -906,10 +947,15 @@ function applyMutation(config: HydratedConfig, mutation: ConfigMutation): { scop
     if (mutation.value) agent.fastMode = true; else delete agent.fastMode;
     return { scope: "agent", agentId: mutation.agentId, runtimeChange: true, affectedAgentIds: [mutation.agentId] };
   }
+  if (mutation.kind === "set-agent-orca") {
+    agent.orca = parseStoredOrca({ bot: mutation.bot, chat: mutation.chat }, "Orca 绑定");
+    return { scope: "agent", agentId: mutation.agentId, runtimeChange: agent.runtime === "orca", affectedAgentIds: [mutation.agentId] };
+  }
   if (mutation.kind === "set-agent-runtime") {
     if (!isUserRuntime(mutation.runtime)) throw new Error(`未知 runtime：${mutation.runtime}`);
     const stored = fromUserRuntime(mutation.runtime);
     assertModel(stored.runtime, mutation.model || "default");
+    if (stored.runtime === "orca" && !agent.orca) throw new Error(`orca runtime 需要先绑定 Orca bot：larkin config orca bot <bot 名> --agent ${mutation.agentId}`);
     agent.runtime = stored.runtime;
     agent.model = mutation.model || "default";
     delete agent.effort;
@@ -1202,6 +1248,7 @@ export function mutateConfig(env: Env, mutation: ConfigMutation, authority: Conf
     const config = normalizeConfig(current.raw, layout.root);
     const priorSignatures = Object.fromEntries(Object.keys(config.agents).map((agentId) => [agentId, agentSignature(config, agentId)]));
     const changed = applyMutation(config, mutation);
+    assertOrcaAgentsUseCliReplyMode(config);
     const stored = toStored(config);
     normalizeConfig(stored, layout.root);
     const bytes = Buffer.from(`${JSON.stringify(stored, null, 2)}\n`, "utf8");
@@ -1276,6 +1323,7 @@ export function commitSetupConfig(env: Env, expectedRevision: string, nextStored
     const current = readConfigFile(layout.configFile, layout.root);
     if (revision(current.bytes) !== expectedRevision) throw new Error("setup 期间配置已被其他命令修改；未覆盖并发更新，请重试 setup");
     const config = normalizeConfig(nextStored, layout.root);
+    assertOrcaAgentsUseCliReplyMode(config);
     const bytes = atomicWriteConfig(layout.configFile, toStored(config));
     return { revision: revision(bytes), config };
   });
@@ -1288,6 +1336,7 @@ export function safeConfigView(config: HydratedConfig, onlyAgentId?: string, cha
     sandbox: agent.sandbox ?? DEFAULT_AGENT_SANDBOX,
     fastMode: agent.fastMode === true,
     replyMode: agent.replyMode ?? null,
+    orca: agent.orca ? { bot: agent.orca.bot, chat: agent.orca.chat } : null,
     mention: {
       override: agent.mentionPolicy ?? "inherit",
       effective: agent.mentionPolicy ?? config.mentionPolicy,

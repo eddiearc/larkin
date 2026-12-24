@@ -4,7 +4,7 @@ import {
   Gauge, Menu, MessageSquareText, RefreshCw, ScrollText, Search, SlidersHorizontal, Users, XCircle,
 } from "lucide-react";
 import { AGENT_TABS, createLatestResponseGate, filterAgents, parseRoute, reconcileAgentId, routeSearch, sameDraft, type AgentTab } from "./dashboard-state";
-import type { CapabilitiesResponse, CapabilityKind, ConfigAgent, ConfigResponse, DashboardAgent, InstructionFilesResponse, RuntimeModel, RuntimeReadinessView, StandingPromptResponse, StatusResponse, WorkspaceProjection } from "./types";
+import type { CapabilitiesResponse, CapabilityKind, ConfigAgent, ConfigResponse, DashboardAgent, InstructionFilesResponse, OrcaBotsResponse, OrcaBotSummary, OrcaModelsResponse, RuntimeModel, RuntimeReadinessView, StandingPromptResponse, StatusResponse, WorkspaceProjection } from "./types";
 import { Badge, Button, EmptyState, Sheet, cn } from "./components/ui";
 import { MENTION_POLICY_OPTIONS } from "./mention-policy";
 import { RUNTIME_OPTIONS } from "../../runtime/user-runtime.js";
@@ -46,6 +46,14 @@ function readinessFailure(error: unknown, fallback: string): string {
 
 async function mutateConfig(body: Record<string, unknown>): Promise<{ revision: string; applyState: string }> {
   return jsonFetch("/api/config", {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json", "X-Larkin-CSRF": bootstrap.csrfCapability },
+    body: JSON.stringify(body),
+  });
+}
+
+async function mutateOrcaBot(body: Record<string, unknown>): Promise<{ ok: true; bot: OrcaBotSummary }> {
+  return jsonFetch("/api/orca/bot", {
     method: "PATCH",
     headers: { "Content-Type": "application/json", "X-Larkin-CSRF": bootstrap.csrfCapability },
     body: JSON.stringify(body),
@@ -247,10 +255,26 @@ function formatReadiness(readiness: RuntimeReadinessView): string {
 /** The draft fields each settings page owns. A page loads, compares and saves only these, so saving one
  * page never resubmits another page's stale value. */
 const SECTION_FIELDS = {
-  model: ["runtime", "model", "effort", "fastMode"],
+  model: ["runtime", "model", "effort", "fastMode", "orcaBot", "orcaChat"],
   reply: ["mention", "replyMode"],
   advanced: ["sandbox", "auditEnabled", "auditGapMinutes"],
 } as const;
+
+interface OrcaBotDraft {
+  bot: string;
+  agent: string;
+  model: string;
+  effort: string;
+}
+
+function orcaBotDraftFromSummary(bot: OrcaBotSummary): OrcaBotDraft {
+  return {
+    bot: bot.name,
+    agent: bot.agent,
+    model: bot.model || "default",
+    effort: bot.effort || "default",
+  };
+}
 
 function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSaved, refreshKey }: {
   /** Which part of the Agent's settings this instance edits; each saves only the fields it shows. */
@@ -272,9 +296,44 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
     status: "loading" | "ready" | "error";
     models: RuntimeModel[];
   } | null>(null);
+  const [orcaDirectory, setOrcaDirectory] = useState<{
+    status: "loading" | "ready" | "error";
+    available: boolean;
+    message?: string;
+    bots: OrcaBotSummary[];
+    agents: OrcaBotsResponse["agents"];
+  } | null>(null);
+  const [orcaRefreshTick, setOrcaRefreshTick] = useState(0);
+  const [orcaBotBaseline, setOrcaBotBaseline] = useState<OrcaBotDraft | null>(null);
+  const [orcaBotDraft, setOrcaBotDraft] = useState<OrcaBotDraft | null>(null);
+  const [orcaModels, setOrcaModels] = useState<{
+    agent: string;
+    status: "loading" | "ready" | "error";
+    available: boolean;
+    message?: string;
+    models: RuntimeModel[];
+  } | null>(null);
   const gate = useRef(createLatestResponseGate());
   const modelDirectoryGate = useRef(createLatestResponseGate());
-  const dirty = !sameDraft(serverDraft, draft);
+  const orcaBotsGate = useRef(createLatestResponseGate());
+  const orcaModelsGate = useRef(createLatestResponseGate());
+  const config = response?.agents[0];
+  const runtime = String(draft.runtime || config?.runtime || "");
+  const selectedOrcaBotName = String(draft.orcaBot || "");
+  const selectedOrcaChat = String(draft.orcaChat || "");
+  const selectedOrcaBot = useMemo(
+    () => (orcaDirectory?.bots || []).find((bot) => bot.name === selectedOrcaBotName) || null,
+    [orcaDirectory, selectedOrcaBotName],
+  );
+  const configDirty = !sameDraft(serverDraft, draft);
+  const orcaBotSettingsDirty = section === "model"
+    && runtime === "orca"
+    && Boolean(orcaBotBaseline && orcaBotDraft && orcaBotDraft.bot === selectedOrcaBotName)
+    && !sameDraft(
+      orcaBotBaseline as unknown as Record<string, unknown>,
+      orcaBotDraft as unknown as Record<string, unknown>,
+    );
+  const dirty = configDirty || orcaBotSettingsDirty;
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   useEffect(() => {
     const beforeUnload = (event: BeforeUnloadEvent) => { if (dirty) event.preventDefault(); };
@@ -294,25 +353,29 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
       const all: Record<string, unknown> = {
         runtime: agent.runtimeOption || agent.runtime, model: agent.model, effort: agent.effort || "default", mention: agent.mention.effective, replyMode: agent.replyMode ?? "cli",
         sandbox: agent.sandbox || "danger-full-access", fastMode: agent.fastMode === true,
+        orcaBot: agent.orca?.bot || "",
+        orcaChat: agent.orca?.chat || "",
         auditEnabled: agent.inboxAudit.effective.enabled,
         auditGapMinutes: formatAuditGapMinutes(agent.inboxAudit.effective.intervalMs),
       };
       const values = Object.fromEntries(SECTION_FIELDS[section].map((key) => [key, all[key]]));
       setResponse(next);
       setServerDraft(values);
-      if (!preserveDraft || !dirty) setDraft(values);
+      if (!preserveDraft || !configDirty) setDraft(values);
     } catch (error) { if (gate.current.accepts(token)) setFeedback(error instanceof Error ? error.message : String(error)); }
     finally { if (gate.current.accepts(token)) setLoading(false); }
-  }, [agentId, dirty, section]);
+  }, [agentId, configDirty, section]);
   useEffect(() => { void load(false); }, [agentId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (refreshKey > 0) void load(true); }, [refreshKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const config = response?.agents[0];
   const update = (key: string, value: unknown) => setDraft((current) => ({ ...current, [key]: value }));
-  const runtime = String(draft.runtime || config?.runtime || "");
   const model = String(draft.model || config?.model || "default");
   useEffect(() => {
     if (section !== "model") return;
+    if (runtime === "orca") {
+      setModelDirectory({ runtime: "orca", status: "ready", models: [{ id: "default", label: "default (Orca bot setting)" }] });
+      return;
+    }
     setModelDirectory({ runtime, status: "loading", models: [] });
     if (!(RUNTIME_OPTIONS as readonly string[]).includes(runtime)) {
       setModelDirectory({ runtime, status: "error", models: [] });
@@ -330,6 +393,79 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
       });
     return () => controller.abort();
   }, [agentId, runtime, section]);
+  useEffect(() => {
+    if (section !== "model" || runtime !== "orca") return;
+    const token = orcaBotsGate.current.issue();
+    const controller = new AbortController();
+    setOrcaDirectory((current) => (current ? { ...current, status: "loading" } : { status: "loading", available: false, bots: [], agents: [] }));
+    void privateGet<OrcaBotsResponse>("/api/orca/bots", { signal: controller.signal })
+      .then((value) => {
+        if (!orcaBotsGate.current.accepts(token)) return;
+        setOrcaDirectory({
+          status: "ready",
+          available: value.available === true,
+          message: value.message,
+          bots: Array.isArray(value.bots) ? value.bots : [],
+          agents: Array.isArray(value.agents) ? value.agents : [],
+        });
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted && orcaBotsGate.current.accepts(token)) {
+          setOrcaDirectory({
+            status: "error",
+            available: false,
+            message: `读取本机 Orca Bot 列表失败：${error instanceof Error ? error.message : String(error)}`,
+            bots: [],
+            agents: [],
+          });
+        }
+      });
+    return () => controller.abort();
+  }, [orcaRefreshTick, runtime, section]);
+  useEffect(() => {
+    if (section !== "model" || runtime !== "orca") return;
+    if (!selectedOrcaBot) {
+      setOrcaBotBaseline(null);
+      setOrcaBotDraft(null);
+      return;
+    }
+    const nextBaseline = orcaBotDraftFromSummary(selectedOrcaBot);
+    setOrcaBotBaseline(nextBaseline);
+    setOrcaBotDraft((current) => (current && current.bot === selectedOrcaBot.name ? current : nextBaseline));
+  }, [runtime, section, selectedOrcaBot]);
+  const activeOrcaAgent = runtime === "orca" ? (orcaBotDraft?.agent || selectedOrcaBot?.agent || "") : "";
+  useEffect(() => {
+    if (section !== "model" || runtime !== "orca" || !activeOrcaAgent) {
+      setOrcaModels(null);
+      return;
+    }
+    const token = orcaModelsGate.current.issue();
+    const controller = new AbortController();
+    setOrcaModels({ agent: activeOrcaAgent, status: "loading", available: false, models: [] });
+    void privateGet<OrcaModelsResponse>(`/api/orca/models?agent=${encodeURIComponent(activeOrcaAgent)}`, { signal: controller.signal })
+      .then((value) => {
+        if (!orcaModelsGate.current.accepts(token)) return;
+        setOrcaModels({
+          agent: activeOrcaAgent,
+          status: "ready",
+          available: value.available === true,
+          message: value.message,
+          models: Array.isArray(value.models) ? value.models : [],
+        });
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted && orcaModelsGate.current.accepts(token)) {
+          setOrcaModels({
+            agent: activeOrcaAgent,
+            status: "error",
+            available: false,
+            message: `暂时无法读取 Orca 智能体 ${activeOrcaAgent} 的模型列表：${error instanceof Error ? error.message : String(error)}`,
+            models: [],
+          });
+        }
+      });
+    return () => controller.abort();
+  }, [activeOrcaAgent, orcaRefreshTick, runtime, section]);
   const directoryReady = modelDirectory?.runtime === runtime && modelDirectory.status === "ready";
   const directoryStatus = modelDirectory?.runtime === runtime ? modelDirectory.status : "loading";
   const models = directoryReady ? modelDirectory.models : [];
@@ -338,13 +474,39 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
     ? (models.some((item) => item.id === model) ? models : [{ id: model, label: `${model} · 当前配置` }, ...models])
     : [{ id: model, label: unavailableLabel }];
   const efforts = directoryReady && model !== "default" ? models.find((item) => item.id === model)?.supportedReasoningEfforts || [] : [];
+  const orcaModelsReady = orcaModels?.agent === activeOrcaAgent && orcaModels.status === "ready" && orcaModels.available;
+  const orcaModelsLoading = orcaModels?.agent === activeOrcaAgent && orcaModels.status === "loading";
+  const currentOrcaModel = orcaBotDraft?.model || "default";
+  const currentOrcaEffort = orcaBotDraft?.effort || "default";
+  const visibleOrcaModels = orcaModelsReady
+    ? (orcaModels.models.some((item) => item.id === currentOrcaModel)
+      ? orcaModels.models
+      : [{ id: currentOrcaModel, label: `${currentOrcaModel} · 当前配置` }, ...orcaModels.models])
+    : [{
+      id: currentOrcaModel,
+      label: `${currentOrcaModel} · 当前配置（${orcaModelsLoading ? "模型目录加载中" : "模型目录不可用"}）`,
+    }];
+  const orcaEfforts = orcaModelsReady
+    ? (orcaModels.models.find((item) => item.id === currentOrcaModel)?.supportedReasoningEfforts || [])
+    : [];
+  const visibleOrcaAgents = useMemo(() => {
+    const list = [...(orcaDirectory?.agents || [])];
+    if (activeOrcaAgent && !list.some((item) => item.id === activeOrcaAgent)) {
+      list.unshift({ id: activeOrcaAgent, name: activeOrcaAgent, isDefault: false });
+    }
+    return list;
+  }, [activeOrcaAgent, orcaDirectory]);
   const sandboxDirty = draft.sandbox !== serverDraft.sandbox;
   const fastDirty = draft.fastMode !== serverDraft.fastMode;
   // Unknown until the directory loads; only an explicit false from the catalog blocks the switch.
   const fastSupported = runtime === "codex" && !(directoryReady && models.find((item) => item.id === model)?.supportsFast === false);
   // Sandbox is a Codex launch parameter, so it is applied the same way as a model change.
   const replyModeDirty = draft.replyMode !== serverDraft.replyMode;
-  const runtimeDirty = draft.runtime !== serverDraft.runtime || draft.model !== serverDraft.model || draft.effort !== serverDraft.effort || sandboxDirty || fastDirty || replyModeDirty;
+  const orcaBindingDirty = runtime === "orca" && (draft.orcaBot !== serverDraft.orcaBot || draft.orcaChat !== serverDraft.orcaChat);
+  const runtimeDirty = draft.runtime !== serverDraft.runtime
+    || (runtime !== "orca" && (draft.model !== serverDraft.model || draft.effort !== serverDraft.effort))
+    || orcaBindingDirty
+    || sandboxDirty || fastDirty || replyModeDirty;
   const auditEnabled = draft.auditEnabled === true;
   const auditGapMinutes = String(draft.auditGapMinutes || "");
   const auditGapDirty = draft.auditGapMinutes !== serverDraft.auditGapMinutes;
@@ -363,13 +525,33 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
       setFeedback("巡检间隔必须在 1 到 1440 分钟之间；草稿已保留。");
       return;
     }
+    if (section === "model" && runtime === "orca" && !selectedOrcaBotName) {
+      setFeedback("请先选择一个本机 Orca Bot 后再保存。");
+      return;
+    }
     setLoading(true);
+    let mutatedLarkin = false;
     try {
       const operations: Array<Record<string, unknown>> = [];
-      if (draft.runtime !== serverDraft.runtime) operations.push({ operation: "set-agent-runtime", agentId, runtime: draft.runtime, model: draft.model });
-      else if (draft.model !== serverDraft.model) operations.push({ operation: "set-agent-model", agentId, model: draft.model });
-      if (draft.effort !== serverDraft.effort) operations.push({ operation: "set-agent-effort", agentId, effort: draft.effort });
-      if (fastDirty) operations.push({ operation: "set-agent-fast-mode", agentId, value: draft.fastMode === true });
+      if (runtime === "orca") {
+        // Bind the Orca bot before switching runtime so config validation always sees the binding.
+        if (orcaBindingDirty || (draft.runtime !== serverDraft.runtime && !config.orca)) {
+          operations.push({
+            operation: "set-agent-orca",
+            agentId,
+            bot: selectedOrcaBotName,
+            ...(selectedOrcaChat ? { chat: selectedOrcaChat } : {}),
+          });
+        }
+        if (draft.runtime !== serverDraft.runtime) {
+          operations.push({ operation: "set-agent-runtime", agentId, runtime: "orca", model: "default" });
+        }
+      } else {
+        if (draft.runtime !== serverDraft.runtime) operations.push({ operation: "set-agent-runtime", agentId, runtime: draft.runtime, model: draft.model });
+        else if (draft.model !== serverDraft.model) operations.push({ operation: "set-agent-model", agentId, model: draft.model });
+        if (draft.effort !== serverDraft.effort) operations.push({ operation: "set-agent-effort", agentId, effort: draft.effort });
+        if (fastDirty) operations.push({ operation: "set-agent-fast-mode", agentId, value: draft.fastMode === true });
+      }
       if (sandboxDirty) operations.push({ operation: "set-agent-sandbox", agentId, value: draft.sandbox });
       if (replyModeDirty) operations.push({ operation: "set-agent-reply-mode", agentId, value: draft.replyMode });
       if (draft.mention !== serverDraft.mention) operations.push({ operation: "set-agent-mention", agentId, value: draft.mention });
@@ -379,7 +561,34 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
         ...(auditGapDirty ? { intervalMs: auditIntervalMs! } : {}),
       });
       let latest: { revision: string; applyState: string } | null = null;
-      for (const operation of operations) latest = await mutateConfig(operation);
+      for (const operation of operations) {
+        latest = await mutateConfig(operation);
+        mutatedLarkin = true;
+      }
+      let updatedOrcaBot: OrcaBotSummary | null = null;
+      if (orcaBotSettingsDirty && orcaBotDraft && orcaBotBaseline) {
+        const botPayload: Record<string, unknown> = { bot: orcaBotDraft.bot };
+        const agentChanged = orcaBotDraft.agent !== orcaBotBaseline.agent;
+        if (agentChanged) {
+          botPayload.agent = orcaBotDraft.agent;
+          if (orcaBotDraft.model !== "default") botPayload.model = orcaBotDraft.model;
+          if (orcaBotDraft.effort !== "default") botPayload.effort = orcaBotDraft.effort;
+        } else {
+          if (orcaBotDraft.model !== orcaBotBaseline.model) botPayload.model = orcaBotDraft.model;
+          if (orcaBotDraft.effort !== orcaBotBaseline.effort) botPayload.effort = orcaBotDraft.effort;
+        }
+        const savedBot = await mutateOrcaBot(botPayload);
+        updatedOrcaBot = savedBot.bot;
+        const syncedDraft = orcaBotDraftFromSummary(updatedOrcaBot);
+        setOrcaBotBaseline(syncedDraft);
+        setOrcaBotDraft(syncedDraft);
+        setOrcaDirectory((current) => current ? {
+          ...current,
+          bots: current.bots.map((item) => item.name === updatedOrcaBot!.name
+            ? { ...item, ...updatedOrcaBot, chats: updatedOrcaBot!.chats.length ? updatedOrcaBot!.chats : item.chats }
+            : item),
+        } : current);
+      }
       if (runtimeDirty) {
         try {
           await requestApply();
@@ -387,13 +596,19 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
         } catch (error) {
           setFeedback(`配置已保存但未应用：${readinessFailure(error, "稍后重试")}`);
         }
+      } else if (updatedOrcaBot) {
+        setFeedback("已更新 Orca Bot 配置");
       } else {
         setFeedback(latest ? "配置已保存" : "没有需要保存的修改");
       }
-      await load(false);
-      onSaved();
-    } catch (error) { setFeedback(readinessFailure(error, error instanceof Error ? error.message : String(error))); }
-    finally { setLoading(false); }
+      if (mutatedLarkin) {
+        await load(false);
+        onSaved();
+      }
+    } catch (error) {
+      if (mutatedLarkin) await load(true);
+      setFeedback(readinessFailure(error, error instanceof Error ? error.message : String(error)));
+    } finally { setLoading(false); }
   };
   const apply = async () => {
     setLoading(true);
@@ -419,10 +634,25 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
   if (!config && loading) return <EmptyState title="加载 Agent 配置…" />;
   if (!config) return <EmptyState title="配置不可用" detail={feedback || "请重试"} />;
   const applyStateLabel = config.apply.applyState === "pending" ? "待应用" : config.apply.applyState === "applied" ? "已应用" : "状态未知";
+  const discardDraft = () => {
+    setDraft(serverDraft);
+    const serverBotName = String(serverDraft.orcaBot || "");
+    const serverBot = (orcaDirectory?.bots || []).find((bot) => bot.name === serverBotName) || null;
+    const restored = serverBot ? orcaBotDraftFromSummary(serverBot) : null;
+    setOrcaBotBaseline(restored);
+    setOrcaBotDraft(restored);
+  };
+  const saveButtonLabel = loading
+    ? "处理中…"
+    : runtimeDirty
+      ? "保存并应用"
+      : orcaBotSettingsDirty
+        ? "保存 Orca Bot 配置"
+        : "保存 Agent 配置";
   const actions = dirty || (section === "model" && config.apply.applyState === "pending") ? <div className="form-actions">
-    {dirty ? <Button disabled={loading} onClick={() => setDraft(serverDraft)}>放弃草稿</Button> : null}
+    {dirty ? <Button disabled={loading} onClick={discardDraft}>放弃草稿</Button> : null}
     {dirty
-      ? <Button className="primary" disabled={loading} onClick={save}>{loading ? "处理中…" : runtimeDirty ? "保存并应用" : "保存 Agent 配置"}</Button>
+      ? <Button className="primary" disabled={loading} onClick={save}>{saveButtonLabel}</Button>
       : <Button className="primary" disabled={loading} onClick={apply}><RefreshCw size={14} /> 应用已保存配置</Button>}
   </div> : null;
   const status = feedback ? <p role="status" className="feedback">{feedback}</p> : null;
@@ -498,15 +728,136 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
       {sandboxDirty ? null : <>{actions}{status}</>}
     </section>
   </div>;
+  const orcaBotsLoading = runtime === "orca" && (!orcaDirectory || orcaDirectory.status === "loading");
+  const orcaAvailable = runtime === "orca" && orcaDirectory?.status === "ready" && orcaDirectory.available;
+  const orcaBots = orcaDirectory?.bots || [];
+  const orcaBoundBotMissing = Boolean(selectedOrcaBotName) && orcaAvailable && !selectedOrcaBot;
+  const showOrcaChatSelect = Boolean(selectedOrcaBot && (selectedOrcaBot.chats.length > 1 || (selectedOrcaChat && !selectedOrcaBot.chats.find((chat) => chat.id === selectedOrcaChat)?.home)));
   return <div className="configuration-page">
     <section className="config-section"><div className="section-heading"><div><h3>模型</h3><p>这个 Agent 用哪个 Runtime 和模型。保存后自动应用，Agent 正忙时会等它空下来再切换。</p></div><Badge className={config.apply.applyState === "pending" ? "warning" : "success"}>{applyStateLabel}</Badge></div>
       <p className="cli-guidance">更多选项可以让 Agent 运行 <code>larkin config --help</code> 自己改。</p>
       {readiness ? <p className="field-help">{formatReadiness(readiness)}</p> : null}
       <div className="config-grid">
-        <label><span>Runtime</span><select value={runtime} disabled={loading} onChange={(event) => { update("runtime", event.target.value); update("model", "default"); update("effort", "default"); if (event.target.value !== "codex") update("fastMode", false); }}>{(response?.runtimeOptions || RUNTIME_OPTIONS).map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
-        <label><span>Model</span><select value={model} disabled={loading || !directoryReady} onChange={(event) => { update("model", event.target.value); if (event.target.value === "default") update("effort", "default"); }}>{visibleModels.map((item) => <option value={item.id} key={item.id}>{item.label || item.id}</option>)}</select></label>
-        <label><span>Effort</span><select value={String(draft.effort || "default")} disabled={loading || !directoryReady || model === "default" || !efforts.length} onChange={(event) => update("effort", event.target.value)}><option value="default">default · 不指定</option>{efforts.map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
+        <label><span>Runtime</span><select value={runtime} disabled={loading} onChange={(event) => {
+          const nextRuntime = event.target.value;
+          update("runtime", nextRuntime);
+          update("model", "default");
+          update("effort", "default");
+          if (nextRuntime !== "codex") update("fastMode", false);
+        }}>{(response?.runtimeOptions || RUNTIME_OPTIONS).map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
+        {runtime === "orca" ? <>
+          <label><span>Orca Bot</span><select
+            aria-label="Orca Bot"
+            value={selectedOrcaBotName}
+            disabled={loading || orcaBotsLoading || (!orcaAvailable && !selectedOrcaBotName) || (orcaAvailable && orcaBots.length === 0 && !selectedOrcaBotName)}
+            onChange={(event) => {
+              const nextBot = event.target.value;
+              update("orcaBot", nextBot);
+              update("orcaChat", nextBot === (config.orca?.bot || "") ? (config.orca?.chat || "") : "");
+            }}
+          >
+            {orcaBotsLoading ? <option value={selectedOrcaBotName}>{selectedOrcaBotName ? `${selectedOrcaBotName}（加载本机 Orca Bot…）` : "加载本机 Orca Bot…"}</option> : null}
+            {!orcaBotsLoading && !selectedOrcaBotName ? <option value="">{orcaAvailable && orcaBots.length ? "请选择 Orca Bot" : "暂无可用 Orca Bot"}</option> : null}
+            {!orcaBotsLoading && selectedOrcaBotName && !selectedOrcaBot ? (
+              <option value={selectedOrcaBotName}>{`${selectedOrcaBotName}${orcaBoundBotMissing ? " · 当前绑定（未在本机列表找到）" : " · 当前绑定"}`}</option>
+            ) : null}
+            {!orcaBotsLoading ? orcaBots.map((bot) => (
+              <option value={bot.name} key={bot.id || bot.name}>
+                {`${bot.name}${bot.name === config.orca?.bot ? "（当前绑定）" : ""}`}
+              </option>
+            )) : null}
+          </select></label>
+          {showOrcaChatSelect && selectedOrcaBot ? (
+            <label><span>Orca 对话</span><select
+              aria-label="Orca 对话"
+              value={selectedOrcaChat}
+              disabled={loading}
+              onChange={(event) => update("orcaChat", event.target.value)}
+            >
+              <option value="">默认（Home 对话）</option>
+              {selectedOrcaBot.chats.map((chat) => (
+                <option value={chat.id} key={chat.id}>
+                  {`${chat.home ? "Home" : (chat.title || chat.id.slice(0, 8))} · ${chat.id.slice(0, 8)}`}
+                </option>
+              ))}
+            </select></label>
+          ) : null}
+        </> : <>
+          <label><span>Model</span><select value={model} disabled={loading || !directoryReady} onChange={(event) => { update("model", event.target.value); if (event.target.value === "default") update("effort", "default"); }}>{visibleModels.map((item) => <option value={item.id} key={item.id}>{item.label || item.id}</option>)}</select></label>
+          <label><span>Effort</span><select value={String(draft.effort || "default")} disabled={loading || !directoryReady || model === "default" || !efforts.length} onChange={(event) => update("effort", event.target.value)}><option value="default">default · 不指定</option>{efforts.map((value) => <option value={value} key={value}>{value}</option>)}</select></label>
+        </>}
       </div>
+      {runtime === "orca" ? <div className="orca-panel">
+        <div className="orca-status-row">
+          <p className="field-help">
+            {config.orca
+              ? `当前绑定：${config.orca.bot}（对话 ${config.orca.chat.slice(0, 8)}…）`
+              : "尚未绑定 Orca Bot：请选择一个本机 Orca Bot 并保存。"}
+          </p>
+          <Button disabled={loading || orcaBotsLoading} onClick={() => setOrcaRefreshTick((value) => value + 1)}>
+            <RefreshCw size={13} /> 刷新 Orca 状态
+          </Button>
+        </div>
+        {config.replyMode === "card" ? (
+          <p className="field-help warning-text">Orca runtime 仅支持普通消息（cli）回复模式，请先在「回复规则」中切换为普通消息后再保存。</p>
+        ) : null}
+        {!orcaBotsLoading && orcaDirectory && !orcaDirectory.available ? (
+          <p className="field-help warning-text">{orcaDirectory.message || "连不上本机 Orca：请先打开 Orca 应用后再刷新。"}</p>
+        ) : null}
+        {orcaAvailable && orcaBots.length === 0 ? (
+          <p className="field-help">本机 Orca 还没有可用的 Bot。请先在 Orca 中创建一个 Bot 并打开它的 Home 对话，然后点击「刷新 Orca 状态」。</p>
+        ) : null}
+        {selectedOrcaBot && orcaBotDraft ? <div className="orca-bot-settings">
+          <p className="field-help">以下智能体、模型和思考档位直接同步到本机 Orca Bot（以 Orca 为准，不重复保存在 Larkin 配置里）。</p>
+          <div className="config-grid">
+            <label><span>Orca 智能体</span><select
+              aria-label="Orca 智能体"
+              value={orcaBotDraft.agent}
+              disabled={loading || !visibleOrcaAgents.length}
+              onChange={(event) => {
+                const nextAgent = event.target.value;
+                // Switching Orca bot agent clears its previous model and effort on Orca.
+                setOrcaBotDraft((current) => current ? { ...current, agent: nextAgent, model: "default", effort: "default" } : current);
+              }}
+            >
+              {visibleOrcaAgents.map((item) => (
+                <option value={item.id} key={item.id}>{item.name !== item.id ? `${item.name} (${item.id})` : item.id}</option>
+              ))}
+            </select></label>
+            <label><span>Orca 模型</span><select
+              aria-label="Orca 模型"
+              value={currentOrcaModel}
+              disabled={loading || !orcaModelsReady}
+              onChange={(event) => {
+                const nextModel = event.target.value;
+                const nextEfforts = orcaModels?.models.find((item) => item.id === nextModel)?.supportedReasoningEfforts || [];
+                setOrcaBotDraft((current) => {
+                  if (!current) return current;
+                  const keepEffort = current.effort === "default" || nextEfforts.includes(current.effort);
+                  return { ...current, model: nextModel, effort: keepEffort ? current.effort : "default" };
+                });
+              }}
+            >
+              {visibleOrcaModels.map((item) => <option value={item.id} key={item.id}>{item.label || item.id}</option>)}
+            </select></label>
+            <label><span>Orca 思考档位</span><select
+              aria-label="Orca 思考档位"
+              value={currentOrcaEffort}
+              disabled={loading || !orcaModelsReady || !orcaEfforts.length}
+              onChange={(event) => setOrcaBotDraft((current) => current ? { ...current, effort: event.target.value } : current)}
+            >
+              <option value="default">default · 不指定</option>
+              {currentOrcaEffort !== "default" && !orcaEfforts.includes(currentOrcaEffort) ? (
+                <option value={currentOrcaEffort}>{`${currentOrcaEffort} · 当前配置`}</option>
+              ) : null}
+              {orcaEfforts.map((value) => <option value={value} key={value}>{value}</option>)}
+            </select></label>
+          </div>
+          {orcaModels && orcaModels.agent === activeOrcaAgent && orcaModels.status !== "loading" && !orcaModels.available ? (
+            <p className="field-help warning-text">{orcaModels.message || `暂时无法读取 Orca 智能体 ${activeOrcaAgent} 的模型列表。`}</p>
+          ) : null}
+        </div> : null}
+      </div> : null}
       {runtime === "codex" ? <div className="fast-mode-row"><div><strong>Fast 模式</strong><p className="field-help">{fastSupported ? "回复更快，消耗的用量也更多。关闭时跟随本机 Codex 自己的设置。" : "这个模型不支持 Fast。"}</p></div><label className="audit-switch"><input type="checkbox" aria-label="Fast 模式" checked={draft.fastMode === true} disabled={loading || (!fastSupported && draft.fastMode !== true)} onChange={(event) => update("fastMode", event.target.checked)} /><span aria-hidden="true" /><b>{draft.fastMode === true ? "已开启" : "已关闭"}</b></label></div> : null}
       {actions}{status}
     </section>

@@ -11,7 +11,24 @@ import { discoverCodexModelCatalog, type DiscoverCodexCatalogOptions } from "../
 import { discoverPiModelCatalog, type DiscoverPiCatalogOptions } from "../runtime/pi-model-catalog.js";
 import { managedOfficialLarkCli } from "../app/agent-lark-cli-workspace.js";
 import { RUNTIME_OPTIONS, isUserRuntime } from "../runtime/user-runtime.js";
-import { probeNativeRuntimeReadiness, RuntimePrerequisiteError } from "../runtime/runtime-readiness.js";
+import { probeNativeRuntimeReadiness, resolveRuntimeExecutable, runtimeCommandFor, runtimeInstallNextAction, RuntimePrerequisiteError } from "../runtime/runtime-readiness.js";
+import {
+  assertValidOrcaAgentId,
+  assertValidOrcaBotName,
+  assertValidOrcaEffort,
+  assertValidOrcaModelId,
+  listOrcaAgentModels,
+  listOrcaBots,
+  listOrcaInstalledAgents,
+  resolveOrcaBotChatForBinding,
+  updateOrcaBotSettings,
+  type OrcaAgentModelOption,
+  type OrcaBotChatSummary,
+  type OrcaBotSettingsUpdate,
+  type OrcaBotSummary,
+  type OrcaCommandRunner,
+  type OrcaInstalledAgent,
+} from "../runtime/orca-runtime.js";
 
 type Env = Record<string, string | undefined>;
 type LarkJsonCall = { command: string; args: string[]; env: Env; maxBuffer: number; timeout: number };
@@ -399,6 +416,145 @@ export function createClaudeModelDirectoryResolver(options: {
   };
 }
 
+export interface OrcaBotsDirectoryView {
+  available: boolean;
+  reason?: "missing" | "unreachable";
+  message?: string;
+  bots: OrcaBotSummary[];
+  agents: OrcaInstalledAgent[];
+}
+
+export interface OrcaModelsDirectoryView {
+  available: boolean;
+  agent: string;
+  origin?: string | null;
+  reason?: "missing" | "unavailable";
+  message?: string;
+  models: OrcaAgentModelOption[];
+}
+
+export type OrcaDirectoryResolver = {
+  listBots(input: { env: Env }): Promise<OrcaBotsDirectoryView>;
+  listModels(input: { agent: string; env: Env }): Promise<OrcaModelsDirectoryView>;
+  resolveBotChat(input: { bot: string; chat?: string; env: Env }): Promise<OrcaBotChatSummary>;
+  updateBotSettings(input: { settings: OrcaBotSettingsUpdate; env: Env }): Promise<OrcaBotSummary>;
+};
+
+export function createOrcaDirectoryResolver(options: {
+  runOrca?: OrcaCommandRunner;
+  resolveExecutable?: (env: Env) => string | null;
+  now?: () => number;
+  modelTtlMs?: number;
+} = {}): OrcaDirectoryResolver {
+  const now = options.now ?? Date.now;
+  const modelTtlMs = options.modelTtlMs ?? 5 * 60_000;
+  const resolveExec = options.resolveExecutable ?? ((env: Env) =>
+    options.runOrca ? "orca" : resolveRuntimeExecutable(runtimeCommandFor("orca", env), env));
+  const modelCache = new Map<string, { expiresAt: number; value: OrcaModelsDirectoryView }>();
+  const modelInFlight = new Map<string, Promise<OrcaModelsDirectoryView>>();
+
+  const requireExecutable = (env: Env): string => {
+    const executable = resolveExec(env);
+    if (!executable) {
+      throw new RuntimePrerequisiteError({
+        runtime: "orca",
+        state: "missing",
+        reason: "orca is not installed",
+        nextAction: runtimeInstallNextAction("orca"),
+      });
+    }
+    return executable;
+  };
+
+  return {
+    async listBots({ env }) {
+      const executable = resolveExec(env);
+      if (!executable) {
+        return {
+          available: false,
+          reason: "missing",
+          message: "本机未安装 Orca CLI（orca）。请先安装并打开 Orca。",
+          bots: [],
+          agents: [],
+        };
+      }
+      try {
+        const [bots, installedAgents] = await Promise.all([
+          listOrcaBots({ command: executable, env, runOrca: options.runOrca, includeChats: true }),
+          listOrcaInstalledAgents({ command: executable, env, runOrca: options.runOrca }).catch(() => null),
+        ]);
+        const agents: OrcaInstalledAgent[] = installedAgents ?? [...new Set(bots.map((bot) => bot.agent).filter(Boolean))]
+          .map((id) => ({ id, name: id, isDefault: false }));
+        return { available: true, bots, agents };
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        return {
+          available: false,
+          reason: "unreachable",
+          message: `连不上本机 Orca：请先打开 Orca 应用后再重试（${detail}）。`,
+          bots: [],
+          agents: [],
+        };
+      }
+    },
+    async listModels({ agent: rawAgent, env }) {
+      const agent = assertValidOrcaAgentId(rawAgent);
+      const executable = resolveExec(env);
+      if (!executable) {
+        return {
+          available: false,
+          agent,
+          reason: "missing",
+          message: "本机未安装 Orca CLI（orca）。请先安装并打开 Orca。",
+          models: [],
+        };
+      }
+      const key = [executable, agent].join("\u0000");
+      pruneCache(modelCache, (entry) => now() >= entry.expiresAt, 32);
+      const cached = modelCache.get(key);
+      if (cached && now() < cached.expiresAt) return cached.value;
+      let pending = modelInFlight.get(key);
+      if (!pending) {
+        pending = (async () => {
+          try {
+            const catalog = await listOrcaAgentModels({ command: executable, env, agent, runOrca: options.runOrca });
+            const value: OrcaModelsDirectoryView = {
+              available: true,
+              agent: catalog.agent,
+              origin: catalog.origin,
+              models: catalog.models,
+            };
+            modelCache.set(key, { expiresAt: now() + modelTtlMs, value });
+            return value;
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            return {
+              available: false,
+              agent,
+              reason: "unavailable",
+              message: `暂时无法读取 Orca 智能体 ${agent} 的模型列表：${detail}`,
+              models: [],
+            };
+          }
+        })();
+        modelInFlight.set(key, pending);
+        void pending.finally(() => {
+          if (modelInFlight.get(key) === pending) modelInFlight.delete(key);
+        }).catch(() => undefined);
+      }
+      return await pending;
+    },
+    async resolveBotChat({ bot, chat, env }) {
+      const executable = requireExecutable(env);
+      return await resolveOrcaBotChatForBinding({ command: executable, env, bot, chat, runOrca: options.runOrca });
+    },
+    async updateBotSettings({ settings, env }) {
+      const executable = requireExecutable(env);
+      return await updateOrcaBotSettings({ command: executable, env, settings, runOrca: options.runOrca });
+    },
+  };
+}
+
 async function sanitizedView(env: Env, chatDirectoryResolver: ChatDirectoryResolver, onlyAgentId?: string, chatId?: string, withChats = true): Promise<Record<string, unknown>> {
   const { config } = loadConfig(env);
   const view = safeConfigView(config, onlyAgentId, chatId, configApplyState(env, config)) as { agents: Array<Record<string, unknown>>; [key: string]: unknown };
@@ -567,6 +723,7 @@ export function createDashboardConfigController({
   piModelDirectoryResolver = createPiModelDirectoryResolver(),
   cursorModelDirectoryResolver = createCursorModelDirectoryResolver(),
   antigravityModelDirectoryResolver = createAntigravityModelDirectoryResolver(),
+  orcaDirectoryResolver = createOrcaDirectoryResolver(),
   probeRuntimeReadiness = probeNativeRuntimeReadiness,
 }: {
   csrfCapability: string;
@@ -578,6 +735,7 @@ export function createDashboardConfigController({
   antigravityModelDirectoryResolver?: AntigravityModelDirectoryResolver;
   codexModelDirectoryResolver?: CodexModelDirectoryResolver;
   piModelDirectoryResolver?: PiModelDirectoryResolver;
+  orcaDirectoryResolver?: OrcaDirectoryResolver;
   probeRuntimeReadiness?: typeof probeNativeRuntimeReadiness;
 }) {
   const resolvePiModelDirectory = async (agentId: string) => {
@@ -718,10 +876,87 @@ export function createDashboardConfigController({
         }
         return true;
       }
+      // An Orca bot picks its model inside Orca, so this is the authored "default" entry via the shared fallback.
+      if (requestUrl.pathname === "/api/models/orca" && req.method === "GET") {
+        try {
+          assertPrivateReadRequest(req, csrfCapability);
+          json(res, 200, { models: await resolveModelDirectory("orca", requestUrl.searchParams.get("agent") || "") });
+        } catch (error) {
+          sendError(res, error, "读取 Orca 模型列表失败");
+        }
+        return true;
+      }
+      if (requestUrl.pathname === "/api/orca/bots" && req.method === "GET") {
+        try {
+          assertPrivateReadRequest(req, csrfCapability);
+          json(res, 200, await orcaDirectoryResolver.listBots({ env }));
+        } catch (error) {
+          sendError(res, error, "读取本机 Orca Bot 列表失败");
+        }
+        return true;
+      }
+      if (requestUrl.pathname === "/api/orca/models" && req.method === "GET") {
+        try {
+          assertPrivateReadRequest(req, csrfCapability);
+          const orcaAgent = assertValidOrcaAgentId(requestUrl.searchParams.get("agent") || "");
+          json(res, 200, await orcaDirectoryResolver.listModels({ agent: orcaAgent, env }));
+        } catch (error) {
+          sendError(res, error, "读取 Orca 智能体模型列表失败");
+        }
+        return true;
+      }
+      if (requestUrl.pathname === "/api/orca/bot" && req.method === "PATCH") {
+        try {
+          assertWriteRequest(req, csrfCapability);
+          const body = await boundedJson(req);
+          const allowed = new Set(["bot", "agent", "model", "effort"]);
+          if (Object.keys(body).some((key) => !allowed.has(key))) throw new Error("invalid orca bot update");
+          const settings: OrcaBotSettingsUpdate = {
+            bot: assertValidOrcaBotName(body.bot),
+            ...(body.agent !== undefined ? { agent: assertValidOrcaAgentId(body.agent) } : {}),
+            ...(body.model !== undefined ? { model: assertValidOrcaModelId(body.model) } : {}),
+            ...(body.effort !== undefined ? { effort: assertValidOrcaEffort(body.effort) } : {}),
+          };
+          if (settings.agent === undefined && settings.model === undefined && settings.effort === undefined) {
+            throw new Error("至少需要修改 Orca Bot 的智能体、模型或思考档位之一");
+          }
+          const bot = await orcaDirectoryResolver.updateBotSettings({ settings, env });
+          json(res, 200, { ok: true, bot });
+        } catch (error) {
+          if (error instanceof RuntimePrerequisiteError) json(res, 400, { error: error.message, readiness: error.readiness });
+          else sendError(res, error, "更新 Orca Bot 配置失败");
+        }
+        return true;
+      }
       if (requestUrl.pathname === "/api/config" && req.method === "PATCH") {
         try {
           assertWriteRequest(req, csrfCapability);
-          const mutation = dashboardMutation(await boundedJson(req));
+          const body = await boundedJson(req);
+          if (body.operation === "set-agent-orca") {
+            const allowed = new Set(["operation", "agentId", "bot", "chat"]);
+            if (Object.keys(body).some((key) => !allowed.has(key))) throw new Error("unsupported operation");
+            const agentId = String(body.agentId || "");
+            const { config } = loadConfig(env);
+            if (!config.agents[agentId]) throw new Error("unknown agent");
+            const bot = assertValidOrcaBotName(body.bot);
+            if (body.chat !== undefined && typeof body.chat !== "string") throw new Error("invalid orca chat");
+            const resolvedChat = await orcaDirectoryResolver.resolveBotChat({
+              bot,
+              chat: typeof body.chat === "string" && body.chat.trim() ? body.chat : undefined,
+              env,
+            });
+            const result = mutateConfig(env, { kind: "set-agent-orca", agentId, bot, chat: resolvedChat.id }, { kind: "user" });
+            json(res, 200, {
+              ok: true,
+              revision: result.revision,
+              persisted: true,
+              applyState: result.applyState,
+              changedScope: result.changedScope,
+              orca: { bot, chat: resolvedChat.id },
+            });
+            return true;
+          }
+          const mutation = dashboardMutation(body);
           await assertRuntimeSwitchReady(mutation);
           await assertDirectoryMutation(mutation);
           const result = mutateConfig(env, mutation, { kind: "user" });

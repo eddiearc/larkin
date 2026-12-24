@@ -9,8 +9,10 @@ const {
   runtimeOptionOf, runtimeOptionTarget, toUserRuntime,
 } = await import(pathToFileURL(path.join(ROOT, "dist/runtime/user-runtime.mjs")).href);
 
-test("user-facing runtimes are the five external ids", () => {
-  assert.deepEqual([...RUNTIME_OPTIONS], ["codex", "claude", "pi", "cursor", "antigravity"]);
+test("user-facing runtimes are the five external ids plus orca", () => {
+  assert.deepEqual([...RUNTIME_OPTIONS], ["codex", "claude", "pi", "cursor", "antigravity", "orca"]);
+  assert.deepEqual(fromUserRuntime("orca"), { runtime: "orca" });
+  assert.equal(isAdapterRuntime("orca"), true);
   assert.deepEqual(fromUserRuntime("cursor"), { runtime: "cursor" });
   assert.equal(isAdapterRuntime("cursor"), true);
   assert.deepEqual(fromUserRuntime("antigravity"), { runtime: "antigravity" });

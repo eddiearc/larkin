@@ -255,10 +255,14 @@ function formatReadiness(readiness: RuntimeReadinessView): string {
 /** The draft fields each settings page owns. A page loads, compares and saves only these, so saving one
  * page never resubmits another page's stale value. */
 const SECTION_FIELDS = {
-  model: ["runtime", "model", "effort", "fastMode", "orcaBot", "orcaChat"],
+  model: ["runtime", "model", "effort", "fastMode", "orcaBot", "orcaChat", "acpCommand", "acpArgsText"],
   reply: ["mention", "replyMode"],
   advanced: ["sandbox", "auditEnabled", "auditGapMinutes"],
 } as const;
+
+function parseAcpArgsLines(text: unknown): string[] {
+  return String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
 
 /** Empty string means "keep Orca's current setting" (do not pass --model / --effort to `orca bot set`). */
 const ORCA_KEEP_CURRENT = "";
@@ -359,6 +363,8 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
         sandbox: agent.sandbox || "danger-full-access", fastMode: agent.fastMode === true,
         orcaBot: agent.orca?.bot || "",
         orcaChat: agent.orca?.chat || "",
+        acpCommand: agent.acp?.command || "",
+        acpArgsText: (agent.acp?.args || []).join("\n"),
         auditEnabled: agent.inboxAudit.effective.enabled,
         auditGapMinutes: formatAuditGapMinutes(agent.inboxAudit.effective.intervalMs),
       };
@@ -529,9 +535,11 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
   // Sandbox is a Codex launch parameter, so it is applied the same way as a model change.
   const replyModeDirty = draft.replyMode !== serverDraft.replyMode;
   const orcaBindingDirty = runtime === "orca" && (draft.orcaBot !== serverDraft.orcaBot || draft.orcaChat !== serverDraft.orcaChat);
+  const acpBindingDirty = runtime === "acp" && (draft.acpCommand !== serverDraft.acpCommand || draft.acpArgsText !== serverDraft.acpArgsText);
   const runtimeDirty = draft.runtime !== serverDraft.runtime
     || (runtime !== "orca" && (draft.model !== serverDraft.model || draft.effort !== serverDraft.effort))
     || orcaBindingDirty
+    || acpBindingDirty
     || sandboxDirty || fastDirty || replyModeDirty;
   const auditEnabled = draft.auditEnabled === true;
   const auditGapMinutes = String(draft.auditGapMinutes || "");
@@ -555,6 +563,10 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
       setFeedback("请先选择一个本机 Orca Bot 后再保存。");
       return;
     }
+    if (section === "model" && runtime === "acp" && !String(draft.acpCommand || "").trim()) {
+      setFeedback("请先填写 ACP Agent 可执行命令后再保存。");
+      return;
+    }
     setLoading(true);
     let mutatedLarkin = false;
     try {
@@ -573,6 +585,14 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
           operations.push({ operation: "set-agent-runtime", agentId, runtime: "orca", model: "default" });
         }
       } else {
+        if (runtime === "acp" && (acpBindingDirty || (draft.runtime !== serverDraft.runtime && !config.acp))) {
+          operations.push({
+            operation: "set-agent-acp",
+            agentId,
+            command: String(draft.acpCommand || "").trim(),
+            args: parseAcpArgsLines(draft.acpArgsText),
+          });
+        }
         if (draft.runtime !== serverDraft.runtime) operations.push({ operation: "set-agent-runtime", agentId, runtime: draft.runtime, model: draft.model });
         else if (draft.model !== serverDraft.model) operations.push({ operation: "set-agent-model", agentId, model: draft.model });
         if (draft.effort !== serverDraft.effort) operations.push({ operation: "set-agent-effort", agentId, effort: draft.effort });
@@ -913,6 +933,24 @@ function AgentConfiguration({ section, agentId, readiness, onDirtyChange, onSave
             <p className="field-help warning-text">{orcaModels.message || `暂时无法读取 Orca 智能体 ${activeOrcaAgent} 的模型列表。`}</p>
           ) : null}
         </div> : null}
+      </div> : null}
+      {runtime === "acp" ? <div className="config-grid">
+        <label><span>ACP 命令</span><input
+          type="text"
+          aria-label="ACP 命令"
+          placeholder="例如 opencode 或 /path/to/acp-agent"
+          value={String(draft.acpCommand || "")}
+          disabled={loading}
+          onChange={(event) => update("acpCommand", event.target.value)}
+        /></label>
+        <label><span>启动参数（每行一个，按 argv 直接执行）</span><textarea
+          aria-label="ACP 启动参数"
+          rows={2}
+          placeholder={"例如：\nacp"}
+          value={String(draft.acpArgsText || "")}
+          disabled={loading}
+          onChange={(event) => update("acpArgsText", event.target.value)}
+        /></label>
       </div> : null}
       {runtime === "codex" ? <div className="fast-mode-row"><div><strong>Fast 模式</strong><p className="field-help">{fastSupported ? "回复更快，消耗的用量也更多。关闭时跟随本机 Codex 自己的设置。" : "这个模型不支持 Fast。"}</p></div><label className="audit-switch"><input type="checkbox" aria-label="Fast 模式" checked={draft.fastMode === true} disabled={loading || (!fastSupported && draft.fastMode !== true)} onChange={(event) => update("fastMode", event.target.checked)} /><span aria-hidden="true" /><b>{draft.fastMode === true ? "已开启" : "已关闭"}</b></label></div> : null}
       {actions}{status}

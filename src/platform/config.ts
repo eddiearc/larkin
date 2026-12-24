@@ -54,6 +54,8 @@ export interface StoredAgent {
   inboxAudit?: InboxAuditSettings;
   /** Orca runtime binding: the Orca bot and the chat (its Orca session id) that Larkin wakes. */
   orca?: OrcaAgentSettings;
+  /** Generic ACP runtime launch configuration: explicit executable + argv array (never shell-joined). */
+  acp?: AcpAgentSettings;
   createdAt?: string;
 }
 
@@ -61,6 +63,12 @@ export interface StoredAgent {
 export interface OrcaAgentSettings {
   bot: string;
   chat: string;
+}
+
+/** Generic ACP runtime launch settings: explicit command + argv array (never shell-interpolated). */
+export interface AcpAgentSettings {
+  command: string;
+  args: string[];
 }
 
 export interface HydratedAgent extends StoredAgent {
@@ -108,7 +116,8 @@ export type ConfigMutation =
   | { kind: "set-agent-effort"; agentId: string; effort: string | null }
   | { kind: "set-agent-sandbox"; agentId: string; value: AgentSandbox }
   | { kind: "set-agent-fast-mode"; agentId: string; value: boolean }
-  | { kind: "set-agent-orca"; agentId: string; bot: string; chat: string };
+  | { kind: "set-agent-orca"; agentId: string; bot: string; chat: string }
+  | { kind: "set-agent-acp"; agentId: string; command: string; args: string[] };
 
 export type ConfigAuthority = { kind: "user" } | { kind: "agent"; agentId: string };
 export interface ConfigMutationResult {
@@ -128,8 +137,9 @@ const TOP_FIELDS_V3 = new Set(["version", "serverId", "activeAgent", "agents"]);
 const TOP_FIELDS_V4 = new Set(["version", "serverId", "mentionPolicy", "activeAgent", "agents"]);
 const OPTIONAL_TOP_FIELDS_V4 = new Set(["inboxAudit", "replyMode"]);
 const AGENT_FIELDS_V3 = new Set(["runtime", "model", "effort", "noMentionChats", "createdAt"]);
-const AGENT_FIELDS_V4 = new Set(["runtime", "model", "effort", "sandbox", "fastMode", "replyMode", "mentionPolicy", "chatMentionPolicies", "inboxAudit", "orca", "createdAt"]);
+const AGENT_FIELDS_V4 = new Set(["runtime", "model", "effort", "sandbox", "fastMode", "replyMode", "mentionPolicy", "chatMentionPolicies", "inboxAudit", "orca", "acp", "createdAt"]);
 const ORCA_FIELDS = new Set(["bot", "chat"]);
+const ACP_FIELDS = new Set(["command", "args"]);
 const ORCA_CHAT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
 const ORCA_CARD_REPLY_REASON = "orca runtime 只支持 cli 回复模式（Orca bot 用 larkin im 命令回复，Larkin 无法把它的输出流进卡片）";
 const LEGACY_AGENT_FIELDS = new Set(["piDistribution", "runtimeOption", "processingEye"]);
@@ -140,11 +150,13 @@ const PI_EFFORTS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", 
 const CODEX_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const CLAUDE_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ANTIGRAVITY_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+const ACP_EFFORT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const PI_MODEL = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._:@+-]+)?$/;
 const CODEX_MODEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CLAUDE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,127}$/;
 const CURSOR_MODEL = /^[A-Za-z0-9][A-Za-z0-9._\[\]=,-]{0,159}$/;
 const ANTIGRAVITY_MODEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ACP_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/\[\]=,@+-]{0,191}$/;
 const CONFIG_LIMIT_BYTES = 1024 * 1024;
 const PROFILE_MIGRATION_ROLLBACK_LIMIT_BYTES = 64 * 1024 * 1024;
 const LOCK_RETRIES = 200;
@@ -226,6 +238,32 @@ function parseStoredOrca(value: unknown, label: string): OrcaAgentSettings {
     throw new Error(`${label}.chat 格式无效（应为 orca bot chats 列出的对话 id）`);
   }
   return { bot: value.bot, chat: value.chat };
+}
+
+function parseStoredAcp(value: unknown, label: string): AcpAgentSettings {
+  if (!isPlainObject(value)) throw new Error(`${label} 必须是普通 object`);
+  assertAllowedFields(value, ACP_FIELDS, label);
+  if (typeof value.command !== "string") throw new Error(`${label}.command 必须是字符串`);
+  const command = value.command.trim();
+  if (!command || command.length > 512 || /[\u0000-\u001f\u007f]/.test(command) || command.startsWith("-")) {
+    throw new Error(`${label}.command 格式无效（必须是 1–512 个字符的单行可执行命令或路径，且不能以 - 开头）`);
+  }
+  if ((command.includes("/") || command.includes("\\")) && !path.isAbsolute(command)) {
+    throw new Error(`${label}.command 不能使用相对路径，请填写 PATH 中的命令名或绝对路径`);
+  }
+  let args: string[] = [];
+  if (Object.hasOwn(value, "args")) {
+    if (!Array.isArray(value.args) || value.args.length > 64) {
+      throw new Error(`${label}.args 必须是最多 64 项的字符串数组`);
+    }
+    args = value.args.map((entry, index) => {
+      if (typeof entry !== "string" || entry.length > 1024 || /[\u0000-\u001f\u007f]/.test(entry)) {
+        throw new Error(`${label}.args[${index}] 必须是长度不超过 1024 且不含控制字符的字符串`);
+      }
+      return entry;
+    });
+  }
+  return { command, args };
 }
 
 export function assertInboxAuditInterval(value: unknown, label = "inbox-audit interval"): asserts value is number {
@@ -324,7 +362,8 @@ function assertModel(runtime: string, model: string): void {
     : runtime === "codex" ? CODEX_MODEL.test(model)
       : runtime === "claude" ? CLAUDE_MODEL.test(model)
         : runtime === "cursor" ? CURSOR_MODEL.test(model)
-          : runtime === "antigravity" ? ANTIGRAVITY_MODEL.test(model) : false;
+          : runtime === "antigravity" ? ANTIGRAVITY_MODEL.test(model)
+            : runtime === "acp" ? ACP_MODEL.test(model) : false;
   if (!safe) throw new Error(`${runtime} model 格式不安全：${model}`);
 }
 
@@ -332,7 +371,8 @@ function runtimeSupportsEffort(runtime: string, effort: string): boolean {
   return runtime === "pi" ? PI_EFFORTS.has(effort)
     : runtime === "codex" ? CODEX_EFFORTS.has(effort)
       : runtime === "claude" ? CLAUDE_EFFORTS.has(effort)
-        : runtime === "antigravity" ? ANTIGRAVITY_EFFORTS.has(effort) : false;
+        : runtime === "antigravity" ? ANTIGRAVITY_EFFORTS.has(effort)
+          : runtime === "acp" ? ACP_EFFORT.test(effort) : false;
 }
 
 function takeLegacyAgentFields(agent: Obj): Obj {
@@ -386,6 +426,7 @@ function validateStoredAgent(key: string, agent: unknown, version: 3 | 4): asser
   if (version === 4 && Object.hasOwn(agent, "mentionPolicy")) assertPolicy(agent.mentionPolicy, `Agent ${key}.mentionPolicy`);
   if (version === 4 && Object.hasOwn(agent, "inboxAudit")) parseStoredInboxAudit(agent.inboxAudit, `Agent ${key}.inboxAudit`);
   if (version === 4 && Object.hasOwn(agent, "orca")) parseStoredOrca(agent.orca, `Agent ${key}.orca`);
+  if (version === 4 && Object.hasOwn(agent, "acp")) parseStoredAcp(agent.acp, `Agent ${key}.acp`);
   if (version === 4 && Object.hasOwn(agent, "chatMentionPolicies")) {
     if (!isPlainObject(agent.chatMentionPolicies)) throw new Error(`Agent ${key}.chatMentionPolicies 必须是普通 object`);
     for (const [chatId, policy] of Object.entries(agent.chatMentionPolicies)) {
@@ -415,6 +456,7 @@ function hydratedStoredAgent(key: string, agent: Obj, version: 3 | 4): StoredAge
     ...(version === 4 && (agent.mentionPolicy === "require" || agent.mentionPolicy === "free") ? { mentionPolicy: agent.mentionPolicy } : {}),
     ...(version === 4 && Object.hasOwn(agent, "inboxAudit") ? { inboxAudit: parseStoredInboxAudit(agent.inboxAudit, `Agent ${key}.inboxAudit`) } : {}),
     ...(version === 4 && Object.hasOwn(agent, "orca") ? { orca: parseStoredOrca(agent.orca, `Agent ${key}.orca`) } : {}),
+    ...(version === 4 && Object.hasOwn(agent, "acp") ? { acp: parseStoredAcp(agent.acp, `Agent ${key}.acp`) } : {}),
     ...(Object.keys(chatMentionPolicies).length ? { chatMentionPolicies, noMentionChats: Object.entries(chatMentionPolicies).filter(([, policy]) => policy === "free").map(([chatId]) => chatId) } : {}),
     ...(typeof agent.createdAt === "string" ? { createdAt: agent.createdAt } : {}),
   };
@@ -434,6 +476,7 @@ export function hydrateAgent(key: string, agent: StoredAgent & { noMentionChats?
     ...(agent.mentionPolicy ? { mentionPolicy: agent.mentionPolicy } : {}),
     ...(agent.inboxAudit ? { inboxAudit: { ...agent.inboxAudit } } : {}),
     ...(agent.orca ? { orca: { ...agent.orca } } : {}),
+    ...(agent.acp ? { acp: { command: agent.acp.command, args: [...agent.acp.args] } } : {}),
     ...(agent.chatMentionPolicies ? { chatMentionPolicies: { ...agent.chatMentionPolicies } } : {}),
     ...(agent.noMentionChats ? { noMentionChats: [...agent.noMentionChats] } : {}),
     ...(agent.createdAt ? { createdAt: agent.createdAt } : {}),
@@ -682,6 +725,7 @@ export function toStored(config: HydratedConfig): {
       stored.inboxAudit = { ...agent.inboxAudit };
     }
     if (agent.orca) stored.orca = { bot: agent.orca.bot, chat: agent.orca.chat };
+    if (agent.acp) stored.acp = { command: agent.acp.command, args: [...agent.acp.args] };
     if (typeof agent.createdAt === "string" && agent.createdAt) stored.createdAt = agent.createdAt;
     out.agents[key] = stored;
   }
@@ -747,6 +791,8 @@ function agentSignature(config: HydratedConfig, agentId: string): string {
     ...(agent.fastMode ? { fastMode: true } : {}),
     // The bot name decides which Orca bot a live session wakes and whose SOUL.md it owns.
     ...(agent.orca ? { orca: { bot: agent.orca.bot, chat: agent.orca.chat } } : {}),
+    // The generic ACP launch command/args determine which ACP agent binary the session spawns.
+    ...(agent.acp ? { acp: { command: agent.acp.command, args: [...agent.acp.args] } } : {}),
   }));
 }
 
@@ -872,6 +918,8 @@ function assertAuthority(authority: ConfigAuthority, mutation: ConfigMutation): 
   if (authority.kind === "agent" && mutation.kind === "set-agent-sandbox") throw new Error("沙箱只能由用户在 dashboard 或终端修改，Agent 不能自己改");
   // Rebinding which Orca bot chat receives this Agent's wakes is an owner decision.
   if (authority.kind === "agent" && mutation.kind === "set-agent-orca") throw new Error("Orca bot 绑定只能由用户在终端修改，Agent 不能自己改");
+  // Configuring an arbitrary external ACP executable is a privileged user decision.
+  if (authority.kind === "agent" && mutation.kind === "set-agent-acp") throw new Error("ACP Agent 命令只能由用户在终端或 dashboard 修改，Agent 不能自己改");
 }
 
 function applyMutation(config: HydratedConfig, mutation: ConfigMutation): { scope: "global" | "agent" | "chat"; agentId?: string; runtimeChange: boolean; affectedAgentIds: string[] } {
@@ -951,11 +999,22 @@ function applyMutation(config: HydratedConfig, mutation: ConfigMutation): { scop
     agent.orca = parseStoredOrca({ bot: mutation.bot, chat: mutation.chat }, "Orca 绑定");
     return { scope: "agent", agentId: mutation.agentId, runtimeChange: agent.runtime === "orca", affectedAgentIds: [mutation.agentId] };
   }
+  if (mutation.kind === "set-agent-acp") {
+    const nextAcp = parseStoredAcp({ command: mutation.command, args: mutation.args }, "ACP 配置");
+    const commandChanged = agent.acp?.command !== nextAcp.command;
+    agent.acp = nextAcp;
+    if (agent.runtime === "acp" && commandChanged) {
+      agent.model = "default";
+      delete agent.effort;
+    }
+    return { scope: "agent", agentId: mutation.agentId, runtimeChange: agent.runtime === "acp", affectedAgentIds: [mutation.agentId] };
+  }
   if (mutation.kind === "set-agent-runtime") {
     if (!isUserRuntime(mutation.runtime)) throw new Error(`未知 runtime：${mutation.runtime}`);
     const stored = fromUserRuntime(mutation.runtime);
     assertModel(stored.runtime, mutation.model || "default");
     if (stored.runtime === "orca" && !agent.orca) throw new Error(`orca runtime 需要先绑定 Orca bot：larkin config orca bot <bot 名> --agent ${mutation.agentId}`);
+    if (stored.runtime === "acp" && !agent.acp) throw new Error(`acp runtime 需要先配置 ACP Agent 命令：larkin config acp set <command> [args...] --agent ${mutation.agentId}`);
     agent.runtime = stored.runtime;
     agent.model = mutation.model || "default";
     delete agent.effort;
@@ -1329,7 +1388,13 @@ export function commitSetupConfig(env: Env, expectedRevision: string, nextStored
   });
 }
 
-export function safeConfigView(config: HydratedConfig, onlyAgentId?: string, chatId?: string, applyState?: Record<string, unknown>): Record<string, unknown> {
+export function safeConfigView(
+  config: HydratedConfig,
+  onlyAgentId?: string,
+  chatId?: string,
+  applyState?: Record<string, unknown>,
+  options: { redactAcpArgs?: boolean } = {},
+): Record<string, unknown> {
   const entries = onlyAgentId ? [[onlyAgentId, config.agents[onlyAgentId]]] as const : Object.entries(config.agents);
   const agents = entries.filter((entry): entry is readonly [string, HydratedAgent] => Boolean(entry[1])).map(([agentId, agent]) => ({
     agentId, runtime: agent.runtime, runtimeOption: toUserRuntime(agent.runtime), model: agent.model, effort: agent.effort ?? null,
@@ -1337,6 +1402,11 @@ export function safeConfigView(config: HydratedConfig, onlyAgentId?: string, cha
     fastMode: agent.fastMode === true,
     replyMode: agent.replyMode ?? null,
     orca: agent.orca ? { bot: agent.orca.bot, chat: agent.orca.chat } : null,
+    acp: agent.acp
+      ? (options.redactAcpArgs
+        ? { command: agent.acp.command, argCount: agent.acp.args.length }
+        : { command: agent.acp.command, args: [...agent.acp.args] })
+      : null,
     mention: {
       override: agent.mentionPolicy ?? "inherit",
       effective: agent.mentionPolicy ?? config.mentionPolicy,

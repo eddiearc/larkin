@@ -45,6 +45,7 @@ const RUNTIME_LABELS: Record<RuntimeOption, string> = {
   cursor: "Cursor CLI（cursor-agent）",
   antigravity: "Antigravity CLI（agy）",
   orca: "Orca bot（本机 orca agent 唤醒）",
+  acp: "通用 ACP Agent（自定义标准 ACP 命令）",
 };
 
 function number(value: string, fallback: number, max: number): number {

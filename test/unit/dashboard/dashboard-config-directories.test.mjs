@@ -468,7 +468,7 @@ test("GET /api/config lists four runtimes and /api/models/builtin-pi is unhandle
     assert.equal(projected.status, 200);
     assert.equal(projected.body.agents[0].runtime, "pi");
     assert.equal(projected.body.agents[0].runtimeOption, "pi");
-    assert.deepEqual(projected.body.runtimeOptions, ["codex", "claude", "pi", "cursor", "antigravity", "orca"]);
+    assert.deepEqual(projected.body.runtimeOptions, ["codex", "claude", "pi", "cursor", "antigravity", "orca", "acp"]);
     assert.equal(Object.hasOwn(projected.body.runtimeModels, "builtin-pi"), false);
     assert.ok(Object.hasOwn(projected.body.runtimeModels, "pi"));
     calls.length = 0;
@@ -644,6 +644,7 @@ test("every runtime the Dashboard offers has a model directory endpoint", async 
     claudeModelDirectoryResolver: resolver("claude"),
     cursorModelDirectoryResolver: resolver("cursor"),
     antigravityModelDirectoryResolver: resolver("antigravity"),
+    acpModelDirectoryResolver: resolver("acp"),
   });
   const { runtimeOptions } = (await get(controller, `/api/config?agent=${APP}`)).body;
   for (const runtime of runtimeOptions) {
@@ -711,6 +712,7 @@ test("dynamic directory GETs require loopback Host and the dashboard capability 
     claudeModelDirectoryResolver: { async resolve() { calls.push("claude"); return []; } },
     cursorModelDirectoryResolver: { async resolve() { calls.push("cursor"); return []; } },
     antigravityModelDirectoryResolver: { async resolve() { calls.push("antigravity"); return []; } },
+    acpModelDirectoryResolver: { async resolve() { calls.push("acp"); return []; } },
   });
 
   const badHost = await get(controller, `/api/models/pi?agent=${APP}`, { host: "evil.example", "x-larkin-csrf": "test" });
@@ -718,11 +720,12 @@ test("dynamic directory GETs require loopback Host and the dashboard capability 
   const missingClaudeCapability = await get(controller, `/api/models/claude?agent=${APP}`, { host: "localhost:9996" });
   const missingCursorCapability = await get(controller, `/api/models/cursor?agent=${APP}`, { host: "localhost:9996" });
   const missingAntigravityCapability = await get(controller, `/api/models/antigravity?agent=${APP}`, { host: "localhost:9996" });
+  const missingAcpCapability = await get(controller, `/api/models/acp?agent=${APP}`, { host: "localhost:9996" });
   const missingCapability = await get(controller, `/api/config?agent=${APP}`, { host: "localhost:9996" });
   assert.equal(badHost.handled, true);
   assert.equal(missingCapability.handled, true);
-  assert.deepEqual([badHost.status, missingCodexCapability.status, missingClaudeCapability.status, missingCursorCapability.status, missingAntigravityCapability.status, missingCapability.status],
-    [403, 403, 403, 403, 403, 403]);
+  assert.deepEqual([badHost.status, missingCodexCapability.status, missingClaudeCapability.status, missingCursorCapability.status, missingAntigravityCapability.status, missingAcpCapability.status, missingCapability.status],
+    [403, 403, 403, 403, 403, 403, 403]);
   assert.deepEqual(calls, [], "untrusted dynamic GETs never reach local credential-backed resolvers");
 });
 

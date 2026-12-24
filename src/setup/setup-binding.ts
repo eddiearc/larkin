@@ -5,6 +5,7 @@ export type StoredAgent = {
   noMentionChats?: string[];
   mentionPolicy?: "require" | "free";
   chatMentionPolicies?: Record<string, "require" | "free">;
+  acp?: { command: string; args: string[] };
   createdAt?: string;
 };
 
@@ -27,6 +28,7 @@ function cloneAgent(agent: StoredAgent): StoredAgent {
     ...(agent.effort ? { effort: agent.effort } : {}),
     ...(agent.mentionPolicy ? { mentionPolicy: agent.mentionPolicy } : {}),
     ...(Object.keys(chatMentionPolicies).length ? { chatMentionPolicies } : {}),
+    ...(agent.acp ? { acp: { command: agent.acp.command, args: [...agent.acp.args] } } : {}),
     ...(agent.createdAt ? { createdAt: agent.createdAt } : {}),
   };
 }

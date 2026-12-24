@@ -1786,7 +1786,8 @@ export function createRuntimeHost(options: {
         workspaceDir: agent.config.workspaceDir, stateDir: agent.config.stateDir,
         env: { LARKIN_PI_COMMAND: process.env.LARKIN_PI_COMMAND, LARKIN_CODEX_COMMAND: process.env.LARKIN_CODEX_COMMAND,
           LARKIN_CLAUDE_COMMAND: process.env.LARKIN_CLAUDE_COMMAND, LARKIN_CURSOR_COMMAND: process.env.LARKIN_CURSOR_COMMAND,
-          LARKIN_ANTIGRAVITY_COMMAND: process.env.LARKIN_ANTIGRAVITY_COMMAND, ...probeEnv } })
+          LARKIN_ANTIGRAVITY_COMMAND: process.env.LARKIN_ANTIGRAVITY_COMMAND, LARKIN_ACP_COMMAND: process.env.LARKIN_ACP_COMMAND,
+          LARKIN_ACP_ARGS: process.env.LARKIN_ACP_ARGS, ...probeEnv } })
         : { runtime: agent.adapter.id, state: "ready" as const };
       if (!agent.authFailureActive) agent.readiness = readiness;
       if (readiness.state !== "ready") throw new RuntimePrerequisiteError(readiness);
@@ -2100,7 +2101,8 @@ export function createRuntimeHost(options: {
         workspaceDir: agent.config.workspaceDir, stateDir: agent.config.stateDir,
         env: { LARKIN_PI_COMMAND: process.env.LARKIN_PI_COMMAND, LARKIN_CODEX_COMMAND: process.env.LARKIN_CODEX_COMMAND,
           LARKIN_CLAUDE_COMMAND: process.env.LARKIN_CLAUDE_COMMAND, LARKIN_CURSOR_COMMAND: process.env.LARKIN_CURSOR_COMMAND,
-          LARKIN_ANTIGRAVITY_COMMAND: process.env.LARKIN_ANTIGRAVITY_COMMAND, ...probeEnv } })
+          LARKIN_ANTIGRAVITY_COMMAND: process.env.LARKIN_ANTIGRAVITY_COMMAND, LARKIN_ACP_COMMAND: process.env.LARKIN_ACP_COMMAND,
+          LARKIN_ACP_ARGS: process.env.LARKIN_ACP_ARGS, ...probeEnv } })
         : { runtime: agent.adapter.id, state: "ready" as const };
       if (readiness.state !== "ready") throw new RuntimePrerequisiteError(readiness);
       const previousRef = previousSessionRefFor(oldSession, "operator reset");

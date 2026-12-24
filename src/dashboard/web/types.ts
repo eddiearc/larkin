@@ -74,7 +74,7 @@ export interface DashboardAgent {
 }
 
 export interface RuntimeReadinessView {
-  runtime?: "codex" | "claude" | "pi" | "cursor" | "antigravity" | "orca";
+  runtime?: "codex" | "claude" | "pi" | "cursor" | "antigravity" | "orca" | "acp";
   state: "missing" | "unauthenticated" | "unavailable" | "incompatible" | "ready";
   executable?: string;
   version?: string;
@@ -103,7 +103,7 @@ export interface KnownChat {
 export interface ConfigAgent {
   agentId: string;
   runtime: string;
-  runtimeOption: "codex" | "claude" | "pi" | "cursor" | "antigravity" | "orca";
+  runtimeOption: "codex" | "claude" | "pi" | "cursor" | "antigravity" | "orca" | "acp";
   model: string;
   effort: string | null;
   /** Codex sandbox; other Runtimes ignore it. */
@@ -113,6 +113,8 @@ export interface ConfigAgent {
   replyMode?: "card" | "cli" | null;
   /** Bound local Orca bot and chat when using the orca runtime. */
   orca?: { bot: string; chat: string } | null;
+  /** Explicit executable and argv array when using the generic acp runtime. */
+  acp?: { command: string; args: string[] } | null;
   mention: { override: "inherit" | "require" | "free"; effective: "require" | "free"; source: "global" | "agent" };
   inboxAudit: {
     override: { enabled: "inherit" | "on" | "off"; intervalMs: "inherit" | number };
@@ -186,7 +188,7 @@ export interface ConfigResponse {
   persistedRevision: string;
   agents: ConfigAgent[];
   runtimeModels: Record<string, RuntimeModel[]>;
-  runtimeOptions: Array<"codex" | "claude" | "pi" | "cursor" | "antigravity" | "orca">;
+  runtimeOptions: Array<"codex" | "claude" | "pi" | "cursor" | "antigravity" | "orca" | "acp">;
 }
 
 export type WorkspaceProjection = {

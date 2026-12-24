@@ -11,6 +11,7 @@ import { isWindows } from "../platform/secure-metadata.js";
 import { TargetRootLayout } from "../platform/root-layout.js";
 import { planSingleRootBinding, type StoredConfig } from "./setup-binding.js";
 import { discoverPiModelCatalog } from "../runtime/pi-model-catalog.js";
+import { assertValidAcpCommand, parseAcpArgsEnv } from "../runtime/acp-runtime.js";
 import { calculatePiCompactionSettings } from "../runtime/pi-compaction-recovery.js";
 import type { SetupAgentChoice } from "./setup-agent-choice.js";
 import * as larkinConfigImport from "../platform/config.js";
@@ -223,7 +224,7 @@ function readSetupSelection(fileArg: string | undefined): SetupAgentChoice | nul
   fs.unlinkSync(file);
   const raw = JSON.parse(bytes) as { runtime?: unknown };
   const runtime = raw?.runtime;
-  if (runtime === "pi" || runtime === "codex" || runtime === "claude" || runtime === "cursor" || runtime === "antigravity" || runtime === "orca") return { runtime };
+  if (runtime === "pi" || runtime === "codex" || runtime === "claude" || runtime === "cursor" || runtime === "antigravity" || runtime === "orca" || runtime === "acp") return { runtime };
   return die("setup Agent 选择无效");
 }
 
@@ -388,6 +389,16 @@ export async function main(): Promise<void> {
       now: new Date().toISOString(),
     });
     const bound = stored.agents[profile.appId];
+    if (bound.runtime === "acp" && !bound.acp && process.env.LARKIN_ACP_COMMAND?.trim()) {
+      const rawCommand = process.env.LARKIN_ACP_COMMAND.trim();
+      const canonical = (rawCommand.includes("/") || rawCommand.includes("\\")) && !path.isAbsolute(rawCommand)
+        ? path.resolve(rawCommand)
+        : rawCommand;
+      bound.acp = {
+        command: assertValidAcpCommand(canonical),
+        args: parseAcpArgsEnv(process.env.LARKIN_ACP_ARGS),
+      };
+    }
 
     fs.mkdirSync(CFG_DIR, { recursive: true });
     larkinConfig.commitSetupConfig(process.env, loaded.revision, stored);

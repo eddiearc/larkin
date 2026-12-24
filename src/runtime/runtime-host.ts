@@ -115,6 +115,7 @@ interface ManagedAgent {
   records: Map<string, DeliveryRecord>; byMessage: Map<string, string>; generation: number;
   poller: NodeJS.Timeout | null; retryTimer: NodeJS.Timeout | null; deliveryRetryTimer: NodeJS.Timeout | null; recreateAttempts: number;
   coalesceWindows: Map<string, TargetCoalesceWindow>;
+  coalescedTargets: Set<string>;
   inFlightDeliveryIds: Set<string>;
   stabilityTimer: NodeJS.Timeout | null; recreateReason: string | null;
   watchdogTimer: NodeJS.Timeout | null; watchdogEpoch: number; watchdogLastProgressAt: number; watchdogCanceling: boolean;
@@ -905,9 +906,19 @@ export function createRuntimeHost(options: {
     }
     return false;
   };
+  const hasCoalescedFollower = (agent: ManagedAgent, target: string, excludeDeliveryId: string): boolean => {
+    for (const candidate of agent.records.values()) {
+      if (candidate.target === target && candidate.deliveryId !== excludeDeliveryId
+        && isCoalesceableRecord(candidate) && candidate.status === "pending" && isRetryDue(candidate)) {
+        return true;
+      }
+    }
+    return false;
+  };
   const clearCoalesceWindows = (agent: ManagedAgent): void => {
     for (const window of agent.coalesceWindows.values()) turnEndRetryScheduler.clearTimeout(window.timer);
     agent.coalesceWindows.clear();
+    agent.coalescedTargets.clear();
   };
   const flushTargetCoalesce = async (agent: ManagedAgent, target: string): Promise<void> => {
     if (agent.stopped || agent.disabledReason || (!agent.session && agent.retryTimer)) return;
@@ -1215,6 +1226,7 @@ export function createRuntimeHost(options: {
         armWatchdog(agent, session, "init");
       }
       const receipt = resultFor(agent, record, result);
+      if (receipt.status === "accepted" && record.target) agent.coalescedTargets.delete(record.target);
       if (receipt.status === "error") triggerFollowup = true;
       return receipt;
     } catch (error) {
@@ -1231,6 +1243,17 @@ export function createRuntimeHost(options: {
     } finally {
       if (submittingEntered) agent.submitting = false;
       agent.inFlightDeliveryIds.delete(record.deliveryId);
+      const target = record.target;
+      if (triggerFollowup) {
+        if (target) agent.coalescedTargets.delete(target);
+      } else if (!agent.stopped && !agent.disabledReason && target && isCoalesceableRecord(record)
+        && agent.coalescedTargets.has(target) && !hasInFlightForTarget(agent, target)) {
+        agent.coalescedTargets.delete(target);
+        if (hasCoalescedFollower(agent, target, record.deliveryId)) {
+          if (coalesceDelayMs > 0) scheduleTargetCoalesce(agent, target);
+          else triggerFollowup = true;
+        }
+      }
       if ((agent.retryAfterSubmit || triggerFollowup) && !agent.stopped) {
         agent.retryAfterSubmit = false;
         queueMicrotask(() => { void retryPending(agent); });
@@ -1977,6 +2000,7 @@ export function createRuntimeHost(options: {
           if (previous.retryTimer) clearTimeout(previous.retryTimer);
           if (previous.deliveryRetryTimer) turnEndRetryScheduler.clearTimeout(previous.deliveryRetryTimer);
           const previousCoalesceWindows = [...previous.coalesceWindows.entries()];
+          const previousCoalescedTargets = new Set(previous.coalescedTargets);
           clearCoalesceWindows(previous);
           if (previous.stabilityTimer) clearTimeout(previous.stabilityTimer);
           clearWatchdog(previous);
@@ -1991,7 +2015,7 @@ export function createRuntimeHost(options: {
           const candidate: ManagedAgent = {
             ...previous, config, adapter, session, launchId: crypto.randomUUID(), busy: false, submitting: false,
             starting: null, retryAfterSubmit: false, generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null,
-            coalesceWindows: new Map(), inFlightDeliveryIds: new Set(),
+            coalesceWindows: new Map(), coalescedTargets: previousCoalescedTargets, inFlightDeliveryIds: new Set(),
             recreateAttempts: 0, stabilityTimer: null, recreateReason: null,
             watchdogTimer: null, watchdogEpoch: 0, watchdogLastProgressAt: 0, watchdogCanceling: false,
             activeToolIds: new Set(), anonToolSeq: 0, stopped: false,
@@ -2358,7 +2382,7 @@ export function createRuntimeHost(options: {
           records: new Map(persisted.records.map((record) => [record.deliveryId, record])),
           byMessage: new Map(persisted.records.map((record) => [record.messageId, record.deliveryId])),
           generation: 0, poller: null, retryTimer: null, deliveryRetryTimer: null, recreateAttempts: 0,
-          coalesceWindows: new Map(), inFlightDeliveryIds: new Set(),
+          coalesceWindows: new Map(), coalescedTargets: new Set(), inFlightDeliveryIds: new Set(),
           stabilityTimer: null, recreateReason: null, watchdogTimer: null, watchdogEpoch: 0, watchdogLastProgressAt: 0,
           watchdogCanceling: false, activeToolIds: new Set(), anonToolSeq: 0,
           stopped: false, disabledReason: null,
@@ -2500,6 +2524,7 @@ export function createRuntimeHost(options: {
           reconcileAbsentCanonical(agent, record);
           const current = agent.records.get(deliveryId) ?? record;
           if (current.status === "consumed") return { status: "accepted", deliveryId };
+          agent.coalescedTargets.add(target);
           const reason = "coalesced into in-flight target notification";
           emit({ type: "delivery", agentId, deliveryId, messageId, status: "deferred", reason });
           return { status: "deferred", deliveryId, reason };
@@ -2509,6 +2534,7 @@ export function createRuntimeHost(options: {
           const current = agent.records.get(deliveryId) ?? record;
           if (current.status === "consumed") return { status: "accepted", deliveryId };
           const hadWindow = agent.coalesceWindows.has(target);
+          if (hadWindow) agent.coalescedTargets.add(target);
           const reason = "notification debounced for target";
           scheduleTargetCoalesce(agent, target);
           // Keep the lead message's OTel trace open until the debounce timer flushes it.

@@ -379,3 +379,126 @@ test("stop, resetSession, and stage().commit() clean up or transfer debounce tim
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("in-flight prompt retryable rejection reschedules one wake for coalesced target messages without looping", async () => {
+  const session = new FakeSession();
+  let releaseFirst;
+  let attempt = 0;
+  session.prompt = async (input) => {
+    session.prompts.push(input);
+    attempt += 1;
+    if (attempt === 1) {
+      await new Promise((resolve) => { releaseFirst = resolve; });
+      return { status: "rejected", inputId: input.inputId, retryable: true, reason: "fetch failed: provider overloaded" };
+    }
+    return { status: "accepted", inputId: input.inputId };
+  };
+  const { root, store, host, config } = makeFixture("cli_coalesceRetryRejectA1", {
+    session,
+    notificationCoalesce: { delayMs: 0 },
+  });
+  const target = "chat:oc_retry_reject";
+  try {
+    await host.start([config]);
+    const msg1 = { message_id: "om_rr_1", target, content: "first", wake: true };
+    const msg2 = { message_id: "om_rr_2", target, content: "second", wake: true };
+    store.appendNdjson("inbox", msg1);
+    const firstDelivery = host.deliver(config.agentId, msg1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(session.prompts.length, 1);
+
+    // Second message arrives while first prompt is still in-flight -> coalesced.
+    store.appendNdjson("inbox", msg2);
+    const secondReceipt = await host.deliver(config.agentId, msg2);
+    assert.equal(secondReceipt.status, "deferred");
+    assert.equal(session.steers.length, 0);
+
+    // First prompt fails with retryable rejection -> exactly one follow-up wake fires with both messages.
+    releaseFirst();
+    const firstReceipt = await firstDelivery;
+    assert.equal(firstReceipt.status, "deferred");
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(session.prompts.length, 2, "coalesced follower must trigger a recovery wake after retryable rejection");
+    assert.equal(session.steers.length, 0);
+    assert.match(session.prompts[1].text, /for chat:oc_retry_reject \(2 pending messages\)/);
+
+    const polled = store.pollInbox({ target });
+    assert.deepEqual(polled.envelopes.map((row) => row.message_id), ["om_rr_1", "om_rr_2"]);
+  } finally {
+    await host.shutdown("retryable rejection test done");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("in-flight prompt throw reschedules one wake for coalesced target messages and stays bounded on repeated throws", async () => {
+  const session = new FakeSession();
+  let releaseFirst;
+  let throwCount = 0;
+  let alwaysThrow = false;
+  session.prompt = async (input) => {
+    session.prompts.push(input);
+    if (session.prompts.length === 1) {
+      await new Promise((resolve) => { releaseFirst = resolve; });
+      throwCount += 1;
+      throw new Error("transient rpc failure");
+    }
+    if (alwaysThrow) {
+      throwCount += 1;
+      throw new Error("persistent rpc failure");
+    }
+    return { status: "accepted", inputId: input.inputId };
+  };
+  const { root, store, scheduler, host, config } = makeFixture("cli_coalescePromptThrowA1", {
+    session,
+    notificationCoalesce: { delayMs: 1_000, maxWaitMs: 5_000 },
+  });
+  const target = "chat:oc_prompt_throw";
+  try {
+    await host.start([config]);
+    const msg1 = { message_id: "om_pt_1", target, content: "first", wake: true };
+    const msg2 = { message_id: "om_pt_2", target, content: "second", wake: true };
+    store.appendNdjson("inbox", msg1);
+    await host.deliver(config.agentId, msg1);
+    await scheduler.advance(1_000);
+    assert.equal(session.prompts.length, 1);
+
+    // Second message arrives while first prompt is still in-flight -> coalesced.
+    store.appendNdjson("inbox", msg2);
+    const secondReceipt = await host.deliver(config.agentId, msg2);
+    assert.equal(secondReceipt.status, "deferred");
+    assert.equal(session.steers.length, 0);
+
+    // First prompt throws -> schedules one debounced follow-up wake (not immediate spin).
+    releaseFirst();
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(session.prompts.length, 1, "debounce mode schedules retry via debounce window rather than spinning");
+    assert.equal(scheduler.pendingCount(), 1);
+
+    await scheduler.advance(1_000);
+    assert.equal(session.prompts.length, 2, "debounced recovery wake fires with live pending count");
+    assert.match(session.prompts[1].text, /for chat:oc_prompt_throw \(2 pending messages\)/);
+    assert.equal(throwCount, 1);
+
+    // Drain, then verify a repeated throw with a coalesced follower retries at most once (no infinite loop).
+    store.pollInbox({ target });
+    session.emit({ type: "turn-start", turnId: "turn-throw-ok" });
+    session.emit({ type: "turn-end", turnId: "turn-throw-ok" });
+    alwaysThrow = true;
+    const msg3 = { message_id: "om_pt_3", target, content: "third", wake: true };
+    const msg4 = { message_id: "om_pt_4", target, content: "fourth", wake: true };
+    store.appendNdjson("inbox", msg3);
+    store.appendNdjson("inbox", msg4);
+    await host.deliver(config.agentId, msg3);
+    await host.deliver(config.agentId, msg4);
+    await scheduler.advance(1_000); // attempt 1 (throws) -> reschedules once
+    await scheduler.advance(1_000); // attempt 2 (throws) -> stops cleanly
+    await scheduler.advance(10_000);
+    assert.equal(session.prompts.length, 4, "bounded single recovery attempt does not spin infinitely on persistent throws");
+    assert.equal(scheduler.pendingCount(), 0);
+  } finally {
+    await host.shutdown("prompt throw test done");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

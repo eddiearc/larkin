@@ -55,6 +55,9 @@ function normalizeRuntime(value: string | null): RuntimeOption | null {
   return die(`未知 runtime \`${value}\`；可选：${RUNTIME_OPTIONS.join(" | ")}`);
 }
 function assertRuntimeInstalled(runtime: RuntimeOption): void {
+  if (runtime === "acp" && !process.env.LARKIN_ACP_COMMAND?.trim()) {
+    die('首次 setup 使用 --runtime acp 请先设置 LARKIN_ACP_COMMAND=<可执行命令>（可选 LARKIN_ACP_ARGS=\'["acp"]\'），或先用其它 runtime 完成 setup 后再运行 `larkin config acp set <command> [args...] --agent <App ID>`');
+  }
   if (resolveRuntimeExecutable(runtimeCommandFor(runtime), process.env)) return;
   die(`${runtime} is not installed；${runtimeInstallNextAction(runtime)}`);
 }

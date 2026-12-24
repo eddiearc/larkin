@@ -15,6 +15,7 @@ import {
   assertValidAcpCommand,
   createAcpRuntimeAdapter,
   discoverAcpModelCatalog,
+  parseAcpArgsEnv,
   probeAcpRuntime,
 } from "../../../dist/runtime/acp-runtime.mjs";
 import { createNativeRuntimeAdapter } from "../../../dist/runtime/runtime-adapters.mjs";
@@ -62,9 +63,10 @@ if (mode === "crash_on_start") {
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
 let activeSessionId = "acp-sess-1";
 let currentModel = "mock-model-a";
-let currentEffort = "medium";
+let currentEffort = process.env.MOCK_ACP_NO_DEFAULT_EFFORT === "1" ? undefined : "medium";
 let activePromptId = null;
 let promptTimer = null;
+let promptCount = 0;
 let buffer = "";
 
 process.on("SIGTERM", () => {
@@ -77,15 +79,26 @@ process.stdin.on("end", () => {
 });
 
 const defaultConfigOptions = [
+  ...(mode === "config_model_only" ? [{
+    id: "model",
+    name: "Model",
+    category: "model",
+    currentValue: currentModel,
+    options: [
+      { value: "cfg-model-1", name: "Config Model 1" },
+      { value: "cfg-model-2", name: "Config Model 2" },
+    ],
+  }] : []),
   {
     id: "thought_level",
     name: "Thinking Level",
     category: "thought_level",
-    currentValue: currentEffort,
+    ...(currentEffort ? { currentValue: currentEffort } : {}),
     options: [
       { value: "low", name: "Low" },
       { value: "medium", name: "Medium" },
       { value: "high", name: "High" },
+      { value: "ultra", name: "Ultra" },
     ],
   },
 ];
@@ -97,10 +110,12 @@ const availableModels = mode === "suffix_models"
       { modelId: "spark-low", name: "Spark (Low)" },
       { modelId: "solo-model", name: "Solo Model" },
     ]
-  : [
-      { modelId: "mock-model-a", name: "Mock Model A" },
-      { modelId: "mock-model-b", name: "Mock Model B" },
-    ];
+  : mode === "config_model_only"
+    ? []
+    : [
+        { modelId: "mock-model-a", name: "Mock Model A" },
+        { modelId: "mock-model-b", name: "Mock Model B" },
+      ];
 
 const handleMessage = (msg) => {
   log({ event: "recv", msg });
@@ -150,30 +165,37 @@ const handleMessage = (msg) => {
       send({ id: msg.id, error: { code: -32603, message: "session not found" } });
       return;
     }
-    activeSessionId = msg.params.sessionId;
-    send({
-      id: msg.id,
-      result: {
-        models: { currentModelId: currentModel, availableModels },
-        configOptions: mode === "suffix_models" ? [] : defaultConfigOptions,
-      },
-    });
+    const delayMs = Number(process.env.MOCK_ACP_LOAD_DELAY_MS || "0");
+    const finishLoad = () => {
+      activeSessionId = msg.params.sessionId;
+      send({
+        id: msg.id,
+        result: {
+          models: { currentModelId: currentModel, availableModels },
+          configOptions: mode === "suffix_models" ? [] : defaultConfigOptions,
+        },
+      });
+    };
+    if (delayMs > 0) setTimeout(finishLoad, delayMs);
+    else finishLoad();
     return;
   }
 
   if (msg.method === "session/new") {
     activeSessionId = "acp-fresh-1";
-    send({
-      id: msg.id,
-      result: {
-        sessionId: activeSessionId,
-        models: {
-          currentModelId: mode === "suffix_models" ? "spark-medium" : currentModel,
-          availableModels,
-        },
-        configOptions: mode === "suffix_models" ? [] : defaultConfigOptions,
-      },
-    });
+    const newResult = {
+      sessionId: activeSessionId,
+      ...(mode === "config_model_only"
+        ? {}
+        : {
+            models: {
+              currentModelId: mode === "suffix_models" ? "spark-medium" : currentModel,
+              availableModels,
+            },
+          }),
+      configOptions: mode === "suffix_models" ? [] : defaultConfigOptions,
+    };
+    send({ id: msg.id, result: newResult });
     send({
       method: "session/update",
       params: { sessionId: activeSessionId, update: { sessionUpdate: "usage_update", used: 512, size: 128000 } },
@@ -192,9 +214,10 @@ const handleMessage = (msg) => {
   }
 
   if (msg.method === "session/set_config_option") {
-    currentEffort = msg.params.value;
+    if (msg.params.configId === "model") currentModel = msg.params.value;
+    else currentEffort = msg.params.value;
     const updated = defaultConfigOptions.map((opt) =>
-      opt.id === msg.params.configId ? { ...opt, currentValue: currentEffort } : opt,
+      opt.id === msg.params.configId ? { ...opt, currentValue: msg.params.value } : opt,
     );
     send({ id: msg.id, result: { configOptions: updated } });
     return;
@@ -211,7 +234,12 @@ const handleMessage = (msg) => {
   }
 
   if (msg.method === "session/prompt") {
+    promptCount += 1;
     const promptText = (msg.params?.prompt || []).map((block) => block.text || "").join("\n");
+    if (mode === "fail_first_prompt" && promptCount === 1) {
+      send({ id: msg.id, error: { code: -32000, message: "transient first turn error" } });
+      return;
+    }
     if (mode === "crash_mid_turn") {
       process.stderr.write("mock crash mid turn\n");
       process.exit(17);
@@ -539,8 +567,8 @@ test("discoverAcpModelCatalog discovers models + configOptions effort and groups
   assert.equal(catalog.effectiveModel, "mock-model-a");
   assert.deepEqual(catalog.agentInfo, { name: "mock-acp-agent", version: "1.2.3" });
   assert.deepEqual(catalog.models, [
-    { id: "mock-model-a", label: "Mock Model A", supportedReasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "medium" },
-    { id: "mock-model-b", label: "Mock Model B", supportedReasoningEfforts: ["low", "medium", "high"], defaultReasoningEffort: "medium" },
+    { id: "mock-model-a", label: "Mock Model A", supportedReasoningEfforts: ["low", "medium", "high", "ultra"], defaultReasoningEffort: "medium" },
+    { id: "mock-model-b", label: "Mock Model B", supportedReasoningEfforts: ["low", "medium", "high", "ultra"], defaultReasoningEffort: "medium" },
   ]);
   const pid = readNdjson(log).find((e) => e.event === "started").pid;
   await waitFor(() => !isPidAlive(pid));
@@ -706,4 +734,324 @@ test("ACP config mutation enforces command/args validation, user-only authority,
   assert.equal(ANTIGRAVITY_ACP_PROFILE.standingPromptMode, "meta");
   assert.equal(CURSOR_ACP_PROFILE.standingPromptMode, "workspace");
   assert.equal(GENERIC_ACP_PROFILE.standingPromptMode, "first-prompt");
+  assert.equal(GENERIC_ACP_PROFILE.busyInput, "gated");
+});
+
+test("P1-1: generic acp retains standing prompt across zero-turn restart/resume and first-prompt errors until a turn succeeds", { timeout: 15_000 }, async () => {
+  const root = makeTempDir("larkin-acp-standing-");
+  const { script, workspace } = createMockAcpServer(root);
+  const stateDir = path.join(root, "state");
+
+  // Scenario A: zero-turn session created on startup, then restarted/resumed before first user message.
+  const envResume = { MOCK_ACP_MODE: "resume_capable", PATH: process.env.PATH };
+  const adapter = createAcpRuntimeAdapter("acp", { env: envResume, commandOverride: script });
+  const startupSession = await adapter.createSession({
+    agentId: "cli_sp1",
+    workspaceDir: workspace,
+    stateDir,
+    standingPrompt: { version: "v1", content: "MUST_SURVIVE_RESTART", hash: "hash-v1" },
+    env: envResume,
+  });
+  activeSessions.push(startupSession);
+  await waitFor(() => startupSession.sessionId === "acp-fresh-1");
+  await startupSession.close("simulated daemon restart before first turn");
+
+  const resumedAfterZeroTurns = await adapter.createSession({
+    agentId: "cli_sp1",
+    workspaceDir: workspace,
+    stateDir,
+    resumeSessionId: "acp-fresh-1",
+    standingPrompt: { version: "v1", content: "MUST_SURVIVE_RESTART", hash: "hash-v1" },
+    env: envResume,
+  });
+  activeSessions.push(resumedAfterZeroTurns);
+  const evA = [];
+  resumedAfterZeroTurns.subscribe((e) => evA.push(e));
+  await waitFor(() => resumedAfterZeroTurns.sessionId === "acp-fresh-1");
+  await resumedAfterZeroTurns.prompt({ inputId: "m1", kind: "initial", text: "first real message" });
+  await waitFor(() => evA.some((e) => e.type === "turn-end"));
+  assert.match(evA.find((e) => e.type === "text-delta").text, /MUST_SURVIVE_RESTART\n\nfirst real message$/);
+  await resumedAfterZeroTurns.close("done after 1 turn");
+
+  // After a successful turn, resuming the same session with the same standing prompt hash must not duplicate it.
+  const resumedAfterSuccess = await adapter.createSession({
+    agentId: "cli_sp1",
+    workspaceDir: workspace,
+    stateDir,
+    resumeSessionId: "acp-fresh-1",
+    standingPrompt: { version: "v1", content: "MUST_SURVIVE_RESTART", hash: "hash-v1" },
+    env: envResume,
+  });
+  activeSessions.push(resumedAfterSuccess);
+  const evA2 = [];
+  resumedAfterSuccess.subscribe((e) => evA2.push(e));
+  await waitFor(() => resumedAfterSuccess.sessionId === "acp-fresh-1");
+  await resumedAfterSuccess.prompt({ inputId: "m2", kind: "user", text: "second message" });
+  await waitFor(() => evA2.some((e) => e.type === "turn-end"));
+  assert.equal(evA2.find((e) => e.type === "text-delta").text, "echo:mock-model-a:medium:second message");
+  await resumedAfterSuccess.close("done");
+
+  // Scenario B: first prompt returns a JSON-RPC error -> retry MUST still carry standing prompt; next turn does not.
+  const envFailFirst = { MOCK_ACP_MODE: "fail_first_prompt", PATH: process.env.PATH };
+  const stateDirB = path.join(root, "state-b");
+  const sessionB = await createAcpRuntimeAdapter("acp", { env: envFailFirst, commandOverride: script }).createSession({
+    agentId: "cli_sp2",
+    workspaceDir: workspace,
+    stateDir: stateDirB,
+    standingPrompt: { version: "v1", content: "RETRY_CARRIES_RULES", hash: "hash-b" },
+    env: envFailFirst,
+  });
+  activeSessions.push(sessionB);
+  const evB = [];
+  sessionB.subscribe((e) => evB.push(e));
+  await waitFor(() => sessionB.sessionId !== null);
+
+  await sessionB.prompt({ inputId: "f1", kind: "initial", text: "attempt 1" });
+  await waitFor(() => evB.filter((e) => e.type === "turn-end").length === 1);
+  assert.ok(evB.some((e) => e.type === "input-error" && e.inputId === "f1"));
+
+  await sessionB.prompt({ inputId: "f2", kind: "initial", text: "attempt 2" });
+  await waitFor(() => evB.filter((e) => e.type === "turn-end").length === 2);
+  assert.match(evB.filter((e) => e.type === "text-delta").at(-1).text, /RETRY_CARRIES_RULES\n\nattempt 2$/);
+
+  await sessionB.prompt({ inputId: "f3", kind: "user", text: "attempt 3" });
+  await waitFor(() => evB.filter((e) => e.type === "turn-end").length === 3);
+  assert.equal(evB.filter((e) => e.type === "text-delta").at(-1).text, "echo:mock-model-a:medium:attempt 3");
+  await sessionB.close("done");
+});
+
+test("P1-2: slow session/load exceeding initialize timeout still restores cleanly without timing out", { timeout: 15_000 }, async () => {
+  const root = makeTempDir("larkin-acp-slow-load-");
+  const { script, workspace } = createMockAcpServer(root);
+  const env = { MOCK_ACP_MODE: "load_only", MOCK_ACP_LOAD_DELAY_MS: "350", PATH: process.env.PATH };
+  const session = await createAcpRuntimeAdapter("acp", {
+    env,
+    commandOverride: script,
+    handshakeTimeoutMs: 120,
+  }).createSession({
+    agentId: "cli_slowload",
+    workspaceDir: workspace,
+    resumeSessionId: "slow-conv-1",
+    standingPrompt: { version: "v1", content: "rules", hash: "h" },
+    env,
+  });
+  activeSessions.push(session);
+  const events = [];
+  session.subscribe((e) => events.push(e));
+  await waitFor(() => session.sessionId === "slow-conv-1");
+  assert.equal(events.some((e) => e.type === "error"), false, "slow session/load must not be killed by initialize timeout");
+  await session.close("done");
+});
+
+test("P1-3 & P2-1: generic acp applies suffix-based effort and clears effort cleanly via updateSettings", { timeout: 15_000 }, async () => {
+  const root = makeTempDir("larkin-acp-effort-");
+  const { script, workspace } = createMockAcpServer(root);
+
+  // Suffix-based effort family (`spark-medium` + `high` -> `spark-high`, live switch to `low` -> `spark-low`, clear -> `spark-medium`).
+  const suffixEnv = { MOCK_ACP_MODE: "suffix_models", PATH: process.env.PATH };
+  const suffixSession = await createAcpRuntimeAdapter("acp", { env: suffixEnv, commandOverride: script }).createSession({
+    agentId: "cli_suffix",
+    workspaceDir: workspace,
+    model: "spark-medium",
+    reasoningEffort: "high",
+    standingPrompt: { version: "v1", content: "", hash: "h" },
+    env: suffixEnv,
+  });
+  activeSessions.push(suffixSession);
+  const suffixEvents = [];
+  suffixSession.subscribe((e) => suffixEvents.push(e));
+  await waitFor(() => suffixSession.sessionId !== null);
+  assert.equal(suffixSession.effectiveModel, "spark-high");
+
+  assert.equal(suffixSession.updateSettings({ model: "spark-medium", reasoningEffort: "low" }), true);
+  assert.equal(suffixSession.effectiveModel, "spark-low");
+  await suffixSession.prompt({ inputId: "s1", kind: "initial", text: "ping1" });
+  await waitFor(() => suffixEvents.filter((e) => e.type === "turn-end").length === 1);
+  assert.match(suffixEvents.filter((e) => e.type === "text-delta").at(-1).text, /^echo:spark-low:/);
+
+  // Clearing effort reverts to base model `spark-medium`.
+  assert.equal(suffixSession.updateSettings({ model: "spark-medium", reasoningEffort: null }), true);
+  assert.equal(suffixSession.effectiveModel, "spark-medium");
+  await suffixSession.prompt({ inputId: "s2", kind: "user", text: "ping2" });
+  await waitFor(() => suffixEvents.filter((e) => e.type === "turn-end").length === 2);
+  assert.match(suffixEvents.filter((e) => e.type === "text-delta").at(-1).text, /^echo:spark-medium:/);
+  await suffixSession.close("done");
+
+  // configOptions effort clearing restores server's initial default (`medium`), and returns false if no default exists.
+  const cfgEnv = { PATH: process.env.PATH };
+  const cfgSession = await createAcpRuntimeAdapter("acp", { env: cfgEnv, commandOverride: script }).createSession({
+    agentId: "cli_cfgeff",
+    workspaceDir: workspace,
+    model: "mock-model-a",
+    reasoningEffort: "high",
+    standingPrompt: { version: "v1", content: "", hash: "h" },
+    env: cfgEnv,
+  });
+  activeSessions.push(cfgSession);
+  const cfgEvents = [];
+  cfgSession.subscribe((e) => cfgEvents.push(e));
+  await waitFor(() => cfgSession.sessionId !== null);
+  assert.equal(cfgSession.effectiveReasoningEffort, "high");
+  assert.equal(cfgSession.updateSettings({ model: "mock-model-a", reasoningEffort: null }), true);
+  assert.equal(cfgSession.effectiveReasoningEffort, "medium");
+  await cfgSession.prompt({ inputId: "c1", kind: "initial", text: "after-clear" });
+  await waitFor(() => cfgEvents.some((e) => e.type === "turn-end"));
+  assert.match(cfgEvents.find((e) => e.type === "text-delta").text, /^echo:mock-model-a:medium:/);
+  await cfgSession.close("done");
+
+  const noDefEnv = { MOCK_ACP_NO_DEFAULT_EFFORT: "1", PATH: process.env.PATH };
+  const noDefSession = await createAcpRuntimeAdapter("acp", { env: noDefEnv, commandOverride: script }).createSession({
+    agentId: "cli_nodef",
+    workspaceDir: workspace,
+    model: "mock-model-a",
+    reasoningEffort: "high",
+    standingPrompt: { version: "v1", content: "", hash: "h" },
+    env: noDefEnv,
+  });
+  activeSessions.push(noDefSession);
+  await waitFor(() => noDefSession.sessionId !== null);
+  assert.equal(noDefSession.updateSettings({ model: "mock-model-a", reasoningEffort: null }), false,
+    "clearing effort without a known server default must return false so Host restarts cleanly");
+  await noDefSession.close("done");
+});
+
+test("P2-2 & P2-3: generic acp gates busyInput while in-turn and supports configOptions category=model", { timeout: 15_000 }, async () => {
+  const root = makeTempDir("larkin-acp-p22-p23-");
+  const { script, workspace, log } = createMockAcpServer(root);
+
+  // P2-2: gated busyInput defers without firing a concurrent session/prompt
+  const slowEnv = { MOCK_ACP_MODE: "slow_cancel", MOCK_ACP_LOG: log, PATH: process.env.PATH };
+  const gatedAdapter = createAcpRuntimeAdapter("acp", { env: slowEnv, commandOverride: script });
+  assert.equal(gatedAdapter.capabilities.busyInput, "gated");
+  const gatedSession = await gatedAdapter.createSession({
+    agentId: "cli_gated",
+    workspaceDir: workspace,
+    standingPrompt: { version: "v1", content: "", hash: "h" },
+    env: slowEnv,
+  });
+  activeSessions.push(gatedSession);
+  const gatedEvents = [];
+  gatedSession.subscribe((e) => gatedEvents.push(e));
+  await waitFor(() => gatedSession.sessionId !== null);
+  assert.equal((await gatedSession.prompt({ inputId: "g1", kind: "initial", text: "turn1" })).status, "accepted");
+  await waitFor(() => readNdjson(log).some((e) => e.event === "recv" && e.msg?.method === "session/prompt"));
+  const busyRes = await gatedSession.busyInput({ inputId: "g2", kind: "inbox_update", text: "turn2" });
+  assert.equal(busyRes.status, "deferred");
+  await gatedSession.cancel("stop");
+  await waitFor(() => gatedEvents.some((e) => e.type === "turn-end"));
+  await gatedSession.close("done");
+  const sentPrompts = readNdjson(log).filter((e) => e.event === "recv" && e.msg?.method === "session/prompt");
+  assert.equal(sentPrompts.length, 1, "gated generic acp must never send concurrent session/prompt");
+
+  // P2-3: configOptions category=model discovery and session/set_config_option selection
+  const cfgModelEnv = { MOCK_ACP_MODE: "config_model_only", PATH: process.env.PATH };
+  const catalog = await discoverAcpModelCatalog({ cwd: workspace, command: script, env: cfgModelEnv });
+  assert.deepEqual(catalog.models.map((m) => m.id), ["cfg-model-1", "cfg-model-2"]);
+
+  const cfgModelSession = await createAcpRuntimeAdapter("acp", { env: cfgModelEnv, commandOverride: script }).createSession({
+    agentId: "cli_cfgmodel",
+    workspaceDir: workspace,
+    model: "cfg-model-2",
+    standingPrompt: { version: "v1", content: "", hash: "h" },
+    env: cfgModelEnv,
+  });
+  activeSessions.push(cfgModelSession);
+  const ev = [];
+  cfgModelSession.subscribe((e) => ev.push(e));
+  await waitFor(() => cfgModelSession.sessionId !== null);
+  assert.equal(cfgModelSession.effectiveModel, "cfg-model-2");
+  await cfgModelSession.prompt({ inputId: "cm1", kind: "initial", text: "hi" });
+  await waitFor(() => ev.some((e) => e.type === "turn-end"));
+  assert.match(ev.find((e) => e.type === "text-delta").text, /^echo:cfg-model-2:/);
+  await cfgModelSession.close("done");
+});
+
+test("P2-4, P2-5, P2-6, P2-7, P2-8: redaction, command-change reset, LARKIN_ACP_ARGS, ultra effort, and relative path rules", () => {
+  const root = makeTempDir("larkin-acp-p2-config-");
+  const { script } = createMockAcpServer(root, "mock-acp-a");
+  const { script: scriptB } = createMockAcpServer(root, "mock-acp-b");
+  const APP = "cli_acpP201";
+  fs.mkdirSync(path.join(root, "agents", APP), { recursive: true });
+  fs.writeFileSync(path.join(root, "config.json"), `${JSON.stringify({
+    version: 4, serverId: "server-p2", mentionPolicy: "require", activeAgent: APP,
+    agents: { [APP]: { runtime: "codex", model: "default" } },
+  }, null, 2)}\n`, { mode: 0o600 });
+  const env = { LARKIN_CONFIG_DIR: root, PATH: process.env.PATH };
+
+  // P2-8: relative paths with separators are rejected in config/validation, canonicalized in CLI.
+  assert.throws(() => assertValidAcpCommand("./mock-acp-a"), /不能使用相对路径/);
+  assert.throws(
+    () => configApi.mutateConfig(env, { kind: "set-agent-acp", agentId: APP, command: "./bin/mock-acp-a", args: [] }, { kind: "user" }),
+    /不能使用相对路径/,
+  );
+  const cli = path.join(ROOT, "dist", "app", "agent-config.mjs");
+  const relCli = spawnSync(process.execPath, [cli, "config", "acp", "set", "--agent", APP, "./bin/mock-acp-a", "--", "--token", "super-secret-xyz"], {
+    cwd: root,
+    env: { ...process.env, ...env },
+    encoding: "utf8",
+  });
+  assert.equal(relCli.status, 0, relCli.stderr);
+  const canonicalScript = fs.realpathSync(script);
+  assert.equal(fs.realpathSync(JSON.parse(relCli.stdout).acp.command), canonicalScript);
+
+  // P2-4: safeConfigView redacts raw acp.args for Agent authority while keeping full args for user/Dashboard.
+  const cfg1 = configApi.loadConfig(env).config;
+  const userView = configApi.safeConfigView(cfg1, APP);
+  assert.equal(fs.realpathSync(userView.agents[0].acp.command), canonicalScript);
+  assert.deepEqual(userView.agents[0].acp.args, ["--token", "super-secret-xyz"]);
+  const agentView = configApi.safeConfigView(cfg1, APP, undefined, undefined, { redactAcpArgs: true });
+  assert.equal(fs.realpathSync(agentView.agents[0].acp.command), canonicalScript);
+  assert.equal(agentView.agents[0].acp.argCount, 2);
+  assert.equal(agentView.agents[0].acp.args, undefined);
+  assert.doesNotMatch(JSON.stringify(agentView), /super-secret-xyz/);
+
+  // P2-7: ultra and other safe agent-reported effort values are accepted.
+  configApi.mutateConfig(env, { kind: "set-agent-runtime", agentId: APP, runtime: "acp", model: "mock-model-a" }, { kind: "user" });
+  configApi.mutateConfig(env, { kind: "set-agent-effort", agentId: APP, effort: "ultra" }, { kind: "user" });
+  assert.equal(configApi.loadConfig(env).config.agents[APP].effort, "ultra");
+
+  // P2-5: switching acp.command resets stale model and effort to default.
+  configApi.mutateConfig(env, { kind: "set-agent-acp", agentId: APP, command: scriptB, args: [] }, { kind: "user" });
+  const afterSwitch = configApi.loadConfig(env).config.agents[APP];
+  assert.equal(afterSwitch.model, "default");
+  assert.equal(afterSwitch.effort, undefined);
+
+  // P2-6: LARKIN_ACP_ARGS parses strict JSON array and rejects shell strings; setup --runtime acp gives clear first-setup guidance.
+  assert.deepEqual(parseAcpArgsEnv('["acp", "--stdio"]'), ["acp", "--stdio"]);
+  assert.throws(() => parseAcpArgsEnv("acp --stdio"), /JSON 字符串数组/);
+  const setupRes = spawnSync(process.execPath, [path.join(ROOT, "dist", "app", "setup.mjs"), "--runtime", "acp"], {
+    env: { ...process.env, LARKIN_CONFIG_DIR: root, LARKIN_ACP_COMMAND: "" },
+    encoding: "utf8",
+  });
+  assert.notEqual(setupRes.status, 0);
+  assert.match(setupRes.stderr, /LARKIN_ACP_COMMAND/);
+});
+
+test.skipIf(process.platform === "win32")("P2-9: terminating an ACP wrapper script also terminates grandchildren that ignore stdin EOF", { timeout: 15_000 }, async () => {
+  const root = makeTempDir("larkin-acp-pgroup-");
+  const { script, workspace } = createMockAcpServer(root);
+  const sleeperPidFile = path.join(root, "sleeper.pid");
+  const wrapper = path.join(root, "bin", "wrapper-acp");
+  fs.writeFileSync(wrapper, `#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! > "${sleeperPidFile}"
+exec "${script}" "$@"
+`, { mode: 0o755 });
+
+  const env = { PATH: process.env.PATH };
+  const session = await createAcpRuntimeAdapter("acp", { env, commandOverride: wrapper, killGraceMs: 200 }).createSession({
+    agentId: "cli_pgroup",
+    workspaceDir: workspace,
+    standingPrompt: { version: "v1", content: "", hash: "h" },
+    env,
+  });
+  activeSessions.push(session);
+  await waitFor(() => session.sessionId !== null && fs.existsSync(sleeperPidFile));
+  const sleeperPid = Number(fs.readFileSync(sleeperPidFile, "utf8").trim());
+  assert.ok(Number.isInteger(sleeperPid) && sleeperPid > 0);
+  assert.equal(isPidAlive(sleeperPid), true);
+
+  await session.close("cleanup");
+  await waitFor(() => !isPidAlive(sleeperPid), 4_000);
+  assert.equal(isPidAlive(sleeperPid), false, "process-group termination must clean up grandchild processes");
 });

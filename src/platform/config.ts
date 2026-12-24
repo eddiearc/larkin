@@ -150,7 +150,7 @@ const PI_EFFORTS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", 
 const CODEX_EFFORTS = new Set(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const CLAUDE_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const ANTIGRAVITY_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
-const ACP_EFFORTS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const ACP_EFFORT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const PI_MODEL = /^[A-Za-z0-9._-]+(\/[A-Za-z0-9._:@+-]+)?$/;
 const CODEX_MODEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CLAUDE_MODEL = /^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,127}$/;
@@ -247,6 +247,9 @@ function parseStoredAcp(value: unknown, label: string): AcpAgentSettings {
   const command = value.command.trim();
   if (!command || command.length > 512 || /[\u0000-\u001f\u007f]/.test(command) || command.startsWith("-")) {
     throw new Error(`${label}.command 格式无效（必须是 1–512 个字符的单行可执行命令或路径，且不能以 - 开头）`);
+  }
+  if ((command.includes("/") || command.includes("\\")) && !path.isAbsolute(command)) {
+    throw new Error(`${label}.command 不能使用相对路径，请填写 PATH 中的命令名或绝对路径`);
   }
   let args: string[] = [];
   if (Object.hasOwn(value, "args")) {
@@ -369,7 +372,7 @@ function runtimeSupportsEffort(runtime: string, effort: string): boolean {
     : runtime === "codex" ? CODEX_EFFORTS.has(effort)
       : runtime === "claude" ? CLAUDE_EFFORTS.has(effort)
         : runtime === "antigravity" ? ANTIGRAVITY_EFFORTS.has(effort)
-          : runtime === "acp" ? ACP_EFFORTS.has(effort) : false;
+          : runtime === "acp" ? ACP_EFFORT.test(effort) : false;
 }
 
 function takeLegacyAgentFields(agent: Obj): Obj {
@@ -997,7 +1000,13 @@ function applyMutation(config: HydratedConfig, mutation: ConfigMutation): { scop
     return { scope: "agent", agentId: mutation.agentId, runtimeChange: agent.runtime === "orca", affectedAgentIds: [mutation.agentId] };
   }
   if (mutation.kind === "set-agent-acp") {
-    agent.acp = parseStoredAcp({ command: mutation.command, args: mutation.args }, "ACP 配置");
+    const nextAcp = parseStoredAcp({ command: mutation.command, args: mutation.args }, "ACP 配置");
+    const commandChanged = agent.acp?.command !== nextAcp.command;
+    agent.acp = nextAcp;
+    if (agent.runtime === "acp" && commandChanged) {
+      agent.model = "default";
+      delete agent.effort;
+    }
     return { scope: "agent", agentId: mutation.agentId, runtimeChange: agent.runtime === "acp", affectedAgentIds: [mutation.agentId] };
   }
   if (mutation.kind === "set-agent-runtime") {
@@ -1379,7 +1388,13 @@ export function commitSetupConfig(env: Env, expectedRevision: string, nextStored
   });
 }
 
-export function safeConfigView(config: HydratedConfig, onlyAgentId?: string, chatId?: string, applyState?: Record<string, unknown>): Record<string, unknown> {
+export function safeConfigView(
+  config: HydratedConfig,
+  onlyAgentId?: string,
+  chatId?: string,
+  applyState?: Record<string, unknown>,
+  options: { redactAcpArgs?: boolean } = {},
+): Record<string, unknown> {
   const entries = onlyAgentId ? [[onlyAgentId, config.agents[onlyAgentId]]] as const : Object.entries(config.agents);
   const agents = entries.filter((entry): entry is readonly [string, HydratedAgent] => Boolean(entry[1])).map(([agentId, agent]) => ({
     agentId, runtime: agent.runtime, runtimeOption: toUserRuntime(agent.runtime), model: agent.model, effort: agent.effort ?? null,
@@ -1387,7 +1402,11 @@ export function safeConfigView(config: HydratedConfig, onlyAgentId?: string, cha
     fastMode: agent.fastMode === true,
     replyMode: agent.replyMode ?? null,
     orca: agent.orca ? { bot: agent.orca.bot, chat: agent.orca.chat } : null,
-    acp: agent.acp ? { command: agent.acp.command, args: [...agent.acp.args] } : null,
+    acp: agent.acp
+      ? (options.redactAcpArgs
+        ? { command: agent.acp.command, argCount: agent.acp.args.length }
+        : { command: agent.acp.command, args: [...agent.acp.args] })
+      : null,
     mention: {
       override: agent.mentionPolicy ?? "inherit",
       effective: agent.mentionPolicy ?? config.mentionPolicy,

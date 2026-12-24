@@ -20,6 +20,7 @@ import type {
 import { isPiThinkingLevel } from "./pi-model-catalog.js";
 import {
   ACP_CAPABILITIES,
+  GENERIC_ACP_CAPABILITIES,
   createAcpRuntimeAdapter,
   cursorStandingPromptRule,
   resolveAntigravityModelId,
@@ -1161,7 +1162,7 @@ const CAPABILITIES: Record<RuntimeId, RuntimeCapabilities> = {
   pi: { standingPrompt: "append", sessionResume: true, busyInput: "boundary", cancel: true },
   cursor: ACP_CAPABILITIES,
   antigravity: ACP_CAPABILITIES,
-  acp: ACP_CAPABILITIES,
+  acp: GENERIC_ACP_CAPABILITIES,
   orca: ORCA_CAPABILITIES,
 };
 

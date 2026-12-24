@@ -24,7 +24,7 @@ import * as larkinConfig from "../platform/config.js";
 import { managedOfficialLarkCli } from "./agent-lark-cli-workspace.js";
 import { RUNTIME_OPTIONS, fromUserRuntime, isUserRuntime, toUserRuntime } from "../runtime/user-runtime.js";
 import { resolveRuntimeExecutable, runtimeCommandFor, runtimeInstallNextAction } from "../runtime/runtime-readiness.js";
-import { assertValidAcpArgs, assertValidAcpCommand, discoverAcpModelCatalog } from "../runtime/acp-runtime.js";
+import { assertValidAcpArgs, assertValidAcpCommand, discoverAcpModelCatalog, parseAcpArgsEnv } from "../runtime/acp-runtime.js";
 import { listOrcaBotChats } from "../runtime/orca-runtime.js";
 
 interface RuntimeModel {
@@ -484,7 +484,11 @@ if (kind === "config") {
     let command = "";
     let args: string[] = [];
     try {
-      command = assertValidAcpCommand(first);
+      const rawCommand = typeof first === "string" ? first.trim() : "";
+      const canonicalCommand = (rawCommand.includes("/") || rawCommand.includes("\\")) && !path.isAbsolute(rawCommand)
+        ? path.resolve(rawCommand)
+        : rawCommand;
+      command = assertValidAcpCommand(canonicalCommand);
       args = assertValidAcpArgs(positionals.slice(3));
     } catch (error) { die(error instanceof Error ? error.message : String(error)); }
     if (!resolveRuntimeExecutable(command, process.env)) {
@@ -579,7 +583,7 @@ if ((["model", "effort"].includes(kind || "") && agent.runtime === "acp") || (ki
       const discovered = await discoverAcpModelCatalog({
         cwd: String(agent.workspaceDir),
         command: acpCommand,
-        args: acpBinding?.args ?? [],
+        args: acpBinding?.args ?? parseAcpArgsEnv(process.env.LARKIN_ACP_ARGS),
         env: process.env,
       });
       catalog.acp = [

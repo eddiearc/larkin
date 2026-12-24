@@ -51,14 +51,22 @@ export const ACP_CAPABILITIES: RuntimeCapabilities = {
   cancel: true,
 };
 
-const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
+export const GENERIC_ACP_CAPABILITIES: RuntimeCapabilities = {
+  standingPrompt: "append",
+  sessionResume: true,
+  busyInput: "gated",
+  cancel: true,
+};
+
+const DEFAULT_INITIALIZE_TIMEOUT_MS = 30_000;
 const DEFAULT_DISCOVERY_TIMEOUT_MS = 30_000;
 const DEFAULT_KILL_GRACE_MS = 2_000;
 const MAX_STDERR_CAPTURE = 4 * 1024;
-const EFFORT_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-const EFFORT_SUFFIX = /^(.+)-(low|medium|high|xhigh|max)$/;
-const EFFORT_LABEL_SUFFIX = /\s*\((?:Low|Medium|High|Extra|XHigh|Max)\)\s*$/i;
+const EFFORT_ORDER = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+const EFFORT_SUFFIX = /^(.+)-(low|medium|high|xhigh|max|ultra)$/;
+const EFFORT_LABEL_SUFFIX = /\s*\((?:Low|Medium|High|Extra|XHigh|Max|Ultra)\)\s*$/i;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const detachedProcesses = new WeakSet<AcpProcessLike>();
 
 export interface AcpWritableLike {
   destroyed?: boolean;
@@ -67,6 +75,7 @@ export interface AcpWritableLike {
 }
 
 export interface AcpProcessLike {
+  readonly pid?: number;
   stdin: AcpWritableLike | null;
   stdout: NodeJS.ReadableStream | null;
   stderr: NodeJS.ReadableStream | null;
@@ -112,6 +121,8 @@ export interface AcpProviderProfile {
   readonly id: AcpRuntimeId;
   readonly label: string;
   readonly standingPromptMode: "meta" | "workspace" | "first-prompt";
+  readonly busyInput?: RuntimeCapabilities["busyInput"];
+  readonly liveModelUpdates?: boolean;
   resolveLaunch(input: AcpLaunchResolveInput): Promise<AcpLaunchSpec> | AcpLaunchSpec;
   prepareWorkspace?(context: AcpWorkspaceContext): void;
   sessionMeta?(standingPrompt: string): Record<string, unknown> | undefined;
@@ -194,6 +205,9 @@ export function assertValidAcpCommand(command: unknown, label = "ACP 命令"): s
   if (!trimmed || trimmed.length > 512 || CONTROL_CHARS.test(trimmed) || trimmed.startsWith("-")) {
     throw new Error(`${label}格式无效（必须是 1–512 个字符的单行可执行命令或路径，且不能以 - 开头）`);
   }
+  if ((trimmed.includes("/") || trimmed.includes("\\")) && !path.isAbsolute(trimmed)) {
+    throw new Error(`${label}不能使用相对路径，请填写 PATH 中的命令名或绝对路径`);
+  }
   return trimmed;
 }
 
@@ -207,6 +221,14 @@ export function assertValidAcpArgs(args: unknown, label = "ACP 参数"): string[
     }
     return item;
   });
+}
+
+export function parseAcpArgsEnv(raw: string | undefined): string[] {
+  if (!raw || !raw.trim()) return [];
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); }
+  catch { throw new Error("LARKIN_ACP_ARGS 必须是合法的 JSON 字符串数组（例如 '[\"acp\"]'）"); }
+  return assertValidAcpArgs(parsed, "LARKIN_ACP_ARGS");
 }
 
 function configuredModel(model: string | undefined): string | undefined {
@@ -223,19 +245,47 @@ export function resolveAntigravityModelId(model: string | undefined, reasoningEf
     : pinned;
 }
 
+function resolveSuffixEffortModelId(
+  model: string | undefined,
+  reasoningEffort: string | null | undefined,
+  availableModelIds?: ReadonlySet<string>,
+): string | undefined {
+  const pinned = configuredModel(model);
+  if (!pinned) return undefined;
+  const effort = reasoningEffort?.trim() || undefined;
+  if (!effort) return pinned;
+  if (EFFORT_SUFFIX.test(pinned)) {
+    const replaced = pinned.replace(EFFORT_SUFFIX, `$1-${effort}`);
+    if (!availableModelIds?.size || availableModelIds.has(replaced)) return replaced;
+  }
+  const appended = `${pinned}-${effort}`;
+  if (availableModelIds?.has(appended)) return appended;
+  return pinned;
+}
+
 export function cursorStandingPromptRule(content: string): string {
   return `---\ndescription: Larkin standing prompt\nalwaysApply: true\n---\n${content.endsWith("\n") ? content : `${content}\n`}`;
 }
 
 function defaultSpawn(command: string, args: readonly string[], options: Record<string, unknown>): AcpProcessLike {
-  return nodeSpawn(command, [...args], { ...options, shell: false }) as unknown as AcpProcessLike;
+  const detach = process.platform !== "win32";
+  const child = nodeSpawn(command, [...args], { ...options, ...(detach ? { detached: true } : {}), shell: false }) as unknown as AcpProcessLike;
+  if (detach && typeof child.pid === "number" && child.pid > 0) detachedProcesses.add(child);
+  return child;
+}
+
+function signalProcessTree(proc: AcpProcessLike, signal: NodeJS.Signals): boolean {
+  if (detachedProcesses.has(proc) && typeof proc.pid === "number" && proc.pid > 0) {
+    try { process.kill(-proc.pid, signal); return true; } catch { /* fall back to direct child kill */ }
+  }
+  try { return proc.kill(signal); } catch { return false; }
 }
 
 function terminateChildProcess(proc: AcpProcessLike, graceMs = DEFAULT_KILL_GRACE_MS): void {
   try { proc.stdin?.end?.(); } catch { /* ignore already-closed stdin */ }
-  try { proc.kill("SIGTERM"); } catch { return; }
+  signalProcessTree(proc, "SIGTERM");
   const timer = setTimeout(() => {
-    try { proc.kill("SIGKILL"); } catch { /* process already exited */ }
+    signalProcessTree(proc, "SIGKILL");
   }, graceMs);
   timer.unref?.();
   const clear = (): void => { clearTimeout(timer); };
@@ -370,15 +420,24 @@ function findEffortConfigOption(configOptions: readonly AcpConfigOption[]): AcpC
     ?? configOptions.find((option) => /^(?:reasoning[_-]?effort|thought[_-]?level|thinking[_-]?level|effort)$/i.test(option.id));
 }
 
+function findModelConfigOption(configOptions: readonly AcpConfigOption[]): AcpConfigOption | undefined {
+  return configOptions.find((option) => option.category === "model")
+    ?? configOptions.find((option) => option.id === "model");
+}
+
 function parseAcpSessionModels(result: Record<string, any> | undefined, configOptions: readonly AcpConfigOption[]): {
   models: AcpCatalogModel[];
   effectiveModel: string;
 } {
   const modelsState = result?.models && typeof result.models === "object" ? result.models as Record<string, unknown> : {};
+  const modelOption = findModelConfigOption(configOptions);
+  const directList = Array.isArray(modelsState.availableModels) ? modelsState.availableModels : [];
+  const rawList: Array<Record<string, unknown>> = directList.length
+    ? directList.filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
+    : (modelOption?.options.map((item) => ({ modelId: item.value, name: item.name })) ?? []);
   const currentModelId = typeof modelsState.currentModelId === "string" && modelsState.currentModelId.trim()
     ? modelsState.currentModelId.trim()
-    : "";
-  const rawList = Array.isArray(modelsState.availableModels) ? modelsState.availableModels : [];
+    : (modelOption?.currentValue ?? "");
   const effortOption = findEffortConfigOption(configOptions);
   const configEfforts = effortOption ? effortOption.options.map((item) => item.value) : [];
   const defaultConfigEffort = effortOption?.currentValue;
@@ -392,9 +451,7 @@ function parseAcpSessionModels(result: Record<string, any> | undefined, configOp
 
   const raw: RawModel[] = [];
   const seen = new Set<string>();
-  for (const entry of rawList) {
-    if (!entry || typeof entry !== "object") continue;
-    const record = entry as Record<string, unknown>;
+  for (const record of rawList) {
     const id = typeof record.modelId === "string" ? record.modelId.trim()
       : typeof record.id === "string" ? record.id.trim() : "";
     if (!id || seen.has(id)) continue;
@@ -453,8 +510,29 @@ function parseAcpSessionModels(result: Record<string, any> | undefined, configOp
 type AcpPending =
   | { kind: "initialize" | "session/new" | "session/resume" | "session/load" }
   | { kind: "session/set_model"; sessionId: string; modelId: string; liveUpdate?: boolean }
-  | { kind: "session/set_config_option"; sessionId: string; configId: string; value: string; liveUpdate?: boolean }
-  | { kind: "prompt"; inputId: string };
+  | { kind: "session/set_config_option"; role: "model" | "effort"; sessionId: string; configId: string; value: string; liveUpdate?: boolean }
+  | { kind: "prompt"; inputId: string; carriedStandingPrompt: boolean };
+
+function standingPromptDeliveryFile(stateDir: string): string {
+  return path.join(stateDir, "runtime", "acp-standing-prompt.json");
+}
+
+function hasDeliveredStandingPrompt(stateDir: string, sessionId: string, hash: string): boolean {
+  try {
+    const raw = JSON.parse(fs.readFileSync(standingPromptDeliveryFile(stateDir), "utf8")) as Record<string, unknown>;
+    return raw?.sessionId === sessionId && raw?.hash === hash;
+  } catch {
+    return false;
+  }
+}
+
+function recordDeliveredStandingPrompt(stateDir: string, sessionId: string, hash: string): void {
+  try {
+    const file = standingPromptDeliveryFile(stateDir);
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    writePrivateAtomic(file, `${JSON.stringify({ sessionId, hash })}\n`);
+  } catch { /* best-effort persistence; session remains functional */ }
+}
 
 type Listener = (event: NormalizedRuntimeEvent) => void;
 
@@ -465,6 +543,9 @@ class AcpSession implements RuntimeSession {
   private currentSessionId: string | null = null;
   private effectiveModelValue: string | null = null;
   private effectiveEffortValue: string | null = null;
+  private initialDefaultEffort: string | null = null;
+  private availableModelIds = new Set<string>();
+  private modelConfigOptionId: string | null = null;
   private resumeSupported = false;
   private loadSupported = false;
   private inTurn = false;
@@ -475,10 +556,10 @@ class AcpSession implements RuntimeSession {
   private thought = "";
   private contextUsage: { tokens: number; contextWindow: number } | null = null;
   private configOptions: AcpConfigOption[] = [];
-  private needsFirstPromptStandingPrompt = false;
+  private standingPromptDelivered = true;
   private settings: RuntimeTurnSettings;
   private readonly pending = new Map<number, AcpPending>();
-  private handshakeTimer: NodeJS.Timeout | null = null;
+  private initializeTimer: NodeJS.Timeout | null = null;
   private closedByCaller = false;
   private closeLines: () => void = () => {};
   private readStderr: () => string = () => "";
@@ -487,22 +568,22 @@ class AcpSession implements RuntimeSession {
     private readonly proc: AcpProcessLike,
     private readonly config: RuntimeSessionCreate,
     private readonly profile: AcpProviderProfile,
-    private readonly options: { handshakeTimeoutMs: number; killGraceMs: number },
+    private readonly options: { initializeTimeoutMs: number; killGraceMs: number },
   ) {
     this.settings = { model: config.model, reasoningEffort: config.reasoningEffort, fastMode: config.fastMode };
     this.readStderr = captureStderr(proc.stderr);
     this.closeLines = attachNdjsonLines(proc.stdout, (message) => this.onMessage(message));
     proc.once("exit", (code, signal) => {
-      this.clearHandshakeTimer();
+      this.clearInitializeTimer();
       this.closeLines();
       this.handleUnexpectedExit(code, signal);
       this.emit({ type: "closed", code, signal });
     });
     proc.once("error", (error) => {
-      this.clearHandshakeTimer();
+      this.clearInitializeTimer();
       this.emit({ type: "error", message: `${acpPrefix(this.profile.label)} 进程启动失败：${error.message}` });
     });
-    this.armHandshakeTimer();
+    this.armInitializeTimer();
     this.request("initialize", {
       protocolVersion: ACP_PROTOCOL_VERSION,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
@@ -528,30 +609,83 @@ class AcpSession implements RuntimeSession {
 
   prompt(input: RuntimeInput): Promise<RuntimeInputResult> { return this.send(input); }
 
-  busyInput(input: RuntimeInput): Promise<RuntimeInputResult> { return this.send(input); }
+  busyInput(input: RuntimeInput): Promise<RuntimeInputResult> {
+    if ((this.profile.busyInput ?? "direct") === "gated" && this.inTurn) {
+      return Promise.resolve({
+        status: "deferred",
+        inputId: input.inputId,
+        reason: `${this.profile.label} session is busy with an active turn`,
+      });
+    }
+    return this.send(input);
+  }
+
+  private resolveEffectiveModelId(settings: RuntimeTurnSettings): string | undefined {
+    if (this.profile.resolveModelId) return this.profile.resolveModelId(settings);
+    if (!this.profile.liveModelUpdates) return undefined;
+    if (findEffortConfigOption(this.configOptions)) return configuredModel(settings.model);
+    return resolveSuffixEffortModelId(settings.model, settings.reasoningEffort, this.availableModelIds);
+  }
+
+  private sendModelSelection(sessionId: string, modelId: string, liveUpdate: boolean): void {
+    if (this.modelConfigOptionId) {
+      this.request("session/set_config_option", {
+        sessionId,
+        configId: this.modelConfigOptionId,
+        value: modelId,
+      }, {
+        kind: "session/set_config_option",
+        role: "model",
+        sessionId,
+        configId: this.modelConfigOptionId,
+        value: modelId,
+        ...(liveUpdate ? { liveUpdate: true } : {}),
+      });
+      return;
+    }
+    this.request("session/set_model", { sessionId, modelId }, {
+      kind: "session/set_model",
+      sessionId,
+      modelId,
+      ...(liveUpdate ? { liveUpdate: true } : {}),
+    });
+  }
 
   updateSettings(next: RuntimeTurnSettings): boolean {
-    if (!this.currentSessionId) return false;
-    const modelResolver = this.profile.resolveModelId;
-    if (!modelResolver) return false;
-    const nextModel = modelResolver(next);
+    if (!this.currentSessionId || (!this.profile.resolveModelId && !this.profile.liveModelUpdates)) return false;
+    const nextModel = this.resolveEffectiveModelId(next);
     if (!nextModel) return false;
+    const effortOption = findEffortConfigOption(this.configOptions);
+    const desiredEffort = next.reasoningEffort?.trim() || undefined;
+    if (effortOption) {
+      if (desiredEffort) {
+        if (!effortOption.options.some((item) => item.value === desiredEffort)) return false;
+      } else if (this.effectiveEffortValue !== null && this.effectiveEffortValue !== this.initialDefaultEffort) {
+        if (!this.initialDefaultEffort) return false;
+      }
+    }
     this.settings = next;
     if (nextModel !== this.effectiveModelValue) {
       this.effectiveModelValue = nextModel;
-      this.request("session/set_model", { sessionId: this.currentSessionId, modelId: nextModel },
-        { kind: "session/set_model", sessionId: this.currentSessionId, modelId: nextModel, liveUpdate: true });
+      this.sendModelSelection(this.currentSessionId, nextModel, true);
     }
-    const desiredEffort = next.reasoningEffort?.trim() || undefined;
-    const effortOption = findEffortConfigOption(this.configOptions);
-    if (effortOption && desiredEffort && desiredEffort !== this.effectiveEffortValue
-        && effortOption.options.some((item) => item.value === desiredEffort)) {
-      this.effectiveEffortValue = desiredEffort;
-      this.request("session/set_config_option", {
-        sessionId: this.currentSessionId,
-        configId: effortOption.id,
-        value: desiredEffort,
-      }, { kind: "session/set_config_option", sessionId: this.currentSessionId, configId: effortOption.id, value: desiredEffort, liveUpdate: true });
+    if (effortOption) {
+      const targetEffort = desiredEffort ?? this.initialDefaultEffort ?? undefined;
+      if (targetEffort && targetEffort !== this.effectiveEffortValue) {
+        this.effectiveEffortValue = targetEffort;
+        this.request("session/set_config_option", {
+          sessionId: this.currentSessionId,
+          configId: effortOption.id,
+          value: targetEffort,
+        }, {
+          kind: "session/set_config_option",
+          role: "effort",
+          sessionId: this.currentSessionId,
+          configId: effortOption.id,
+          value: targetEffort,
+          liveUpdate: true,
+        });
+      }
     }
     return true;
   }
@@ -572,32 +706,32 @@ class AcpSession implements RuntimeSession {
 
   async close(_reason: string): Promise<void> {
     this.closedByCaller = true;
-    this.clearHandshakeTimer();
+    this.clearInitializeTimer();
     this.closeLines();
     terminateChildProcess(this.proc, this.options.killGraceMs);
   }
 
-  private armHandshakeTimer(): void {
-    this.clearHandshakeTimer();
-    if (this.options.handshakeTimeoutMs <= 0) return;
-    this.handshakeTimer = setTimeout(() => {
+  private armInitializeTimer(): void {
+    this.clearInitializeTimer();
+    if (this.options.initializeTimeoutMs <= 0) return;
+    this.initializeTimer = setTimeout(() => {
       if (this.currentSessionId || this.closedByCaller) return;
       const stderr = this.readStderr();
       const detail = stderr ? `（stderr：${stderr}）` : "";
       this.emit({
         type: "error",
-        message: `${acpPrefix(this.profile.label)} 初始化超时（${this.options.handshakeTimeoutMs}ms）${detail}`,
+        message: `${acpPrefix(this.profile.label)} 初始化超时（${this.options.initializeTimeoutMs}ms）${detail}`,
       });
       this.closedByCaller = true;
       terminateChildProcess(this.proc, this.options.killGraceMs);
-    }, this.options.handshakeTimeoutMs);
-    this.handshakeTimer.unref?.();
+    }, this.options.initializeTimeoutMs);
+    this.initializeTimer.unref?.();
   }
 
-  private clearHandshakeTimer(): void {
-    if (this.handshakeTimer) {
-      clearTimeout(this.handshakeTimer);
-      this.handshakeTimer = null;
+  private clearInitializeTimer(): void {
+    if (this.initializeTimer) {
+      clearTimeout(this.initializeTimer);
+      this.initializeTimer = null;
     }
   }
 
@@ -632,12 +766,18 @@ class AcpSession implements RuntimeSession {
     }
   }
 
-  private buildPromptBlocks(input: RuntimeInput): Array<{ type: "text"; text: string }> {
-    if (this.needsFirstPromptStandingPrompt && this.config.standingPrompt.content.trim()) {
-      this.needsFirstPromptStandingPrompt = false;
-      return [{ type: "text", text: `${this.config.standingPrompt.content.trim()}\n\n${input.text}` }];
+  private buildPromptBlocks(input: RuntimeInput): { blocks: Array<{ type: "text"; text: string }>; carriedStandingPrompt: boolean } {
+    const standing = this.config.standingPrompt.content.trim();
+    if (!this.standingPromptDelivered && standing) {
+      return {
+        blocks: [{ type: "text", text: `${standing}\n\n${input.text}` }],
+        carriedStandingPrompt: true,
+      };
     }
-    return [{ type: "text", text: input.text }];
+    return {
+      blocks: [{ type: "text", text: input.text }],
+      carriedStandingPrompt: false,
+    };
   }
 
   private async send(input: RuntimeInput): Promise<RuntimeInputResult> {
@@ -652,9 +792,8 @@ class AcpSession implements RuntimeSession {
     }
     const id = ++this.requestId;
     const previous = this.latestPrompt;
-    const willPrependStandingPrompt = this.needsFirstPromptStandingPrompt;
-    const promptBlocks = this.buildPromptBlocks(input);
-    this.pending.set(id, { kind: "prompt", inputId: input.inputId });
+    const { blocks: promptBlocks, carriedStandingPrompt } = this.buildPromptBlocks(input);
+    this.pending.set(id, { kind: "prompt", inputId: input.inputId, carriedStandingPrompt });
     this.latestPrompt = id;
     if (previous !== null) {
       this.superseded.add(previous);
@@ -668,7 +807,6 @@ class AcpSession implements RuntimeSession {
     }, input.inputId);
     if (result.status !== "accepted") {
       this.pending.delete(id);
-      if (willPrependStandingPrompt) this.needsFirstPromptStandingPrompt = true;
       if (previous !== null) this.superseded.delete(previous);
       if (this.latestPrompt === id) this.latestPrompt = previous;
       if (started) {
@@ -720,13 +858,14 @@ class AcpSession implements RuntimeSession {
     this.pending.delete(id);
     const error = message.error ? String(message.error.message || `${pending.kind} failed`) : null;
     if (pending.kind === "initialize") {
+      // Clear the lightweight initialize timer once handshake completes; slower session/load
+      // or session/resume calls are governed by RuntimeHost's LARKIN_SESSION_INIT_TIMEOUT_MS.
+      this.clearInitializeTimer();
       if (error) {
-        this.clearHandshakeTimer();
         return this.emit({ type: "error", message: `${acpPrefix(this.profile.label)} initialize 失败：${error}` });
       }
       const versionError = validateProtocolVersion(this.profile.label, message.result);
       if (versionError) {
-        this.clearHandshakeTimer();
         return this.emit({ type: "error", message: versionError });
       }
       const caps = message.result?.agentCapabilities;
@@ -761,14 +900,12 @@ class AcpSession implements RuntimeSession {
     if (pending.kind === "session/new") {
       const sessionId = message.result?.sessionId;
       if (error || typeof sessionId !== "string" || !sessionId.trim()) {
-        this.clearHandshakeTimer();
         return this.emit({ type: "error", message: `${acpPrefix(this.profile.label)} 会话创建失败：${error ?? "未返回 sessionId"}` });
       }
       return this.finishSessionSetup(sessionId, message.result, true);
     }
     if (pending.kind === "session/set_model") {
       if (error) {
-        if (!pending.liveUpdate) this.clearHandshakeTimer();
         if (/unknown model|invalid model/i.test(error)) this.emit({ type: "configuration-error", message: error });
         else this.emit({ type: "error", message: `${acpPrefix(this.profile.label)} 模型切换失败：${error}` });
         return;
@@ -778,18 +915,31 @@ class AcpSession implements RuntimeSession {
     }
     if (pending.kind === "session/set_config_option") {
       if (error) {
-        if (!pending.liveUpdate) this.clearHandshakeTimer();
-        this.emit({ type: "error", message: `${acpPrefix(this.profile.label)} 配置项 ${pending.configId} 设置失败：${error}` });
+        if (pending.role === "model" && /unknown model|invalid model|unknown value|invalid value/i.test(error)) {
+          this.emit({ type: "configuration-error", message: error });
+        } else {
+          this.emit({ type: "error", message: `${acpPrefix(this.profile.label)} 配置项 ${pending.configId} 设置失败：${error}` });
+        }
         return;
       }
       if (Array.isArray(message.result?.configOptions)) {
         this.configOptions = parseAcpConfigOptions(message.result.configOptions);
       }
-      if (!pending.liveUpdate) this.adopt(pending.sessionId, this.effectiveModelValue ?? undefined, pending.value);
+      if (!pending.liveUpdate) {
+        if (pending.role === "model") this.applyInitialEffortOrAdopt(pending.sessionId, pending.value);
+        else this.adopt(pending.sessionId, this.effectiveModelValue ?? undefined, pending.value);
+      }
       return;
     }
     this.superseded.delete(id);
-    if (pending.kind !== "prompt" || id !== this.latestPrompt) return;
+    if (pending.kind !== "prompt") return;
+    if (!error && message.result?.stopReason !== "cancelled" && pending.carriedStandingPrompt) {
+      this.standingPromptDelivered = true;
+      if (this.config.stateDir && this.currentSessionId) {
+        recordDeliveredStandingPrompt(this.config.stateDir, this.currentSessionId, this.config.standingPrompt.hash);
+      }
+    }
+    if (id !== this.latestPrompt) return;
     this.latestPrompt = null;
     this.superseded.clear();
     this.flush();
@@ -827,15 +977,34 @@ class AcpSession implements RuntimeSession {
 
   private finishSessionSetup(sessionId: string, result: Record<string, any> | undefined, isFreshSession: boolean): void {
     this.configOptions = parseAcpConfigOptions(result?.configOptions);
-    this.needsFirstPromptStandingPrompt = isFreshSession && this.profile.standingPromptMode === "first-prompt";
+    const modelOption = findModelConfigOption(this.configOptions);
+    const directModels = Array.isArray(result?.models?.availableModels) ? result.models.availableModels : [];
+    this.availableModelIds = new Set<string>();
+    for (const entry of directModels) {
+      if (!entry || typeof entry !== "object") continue;
+      const id = typeof entry.modelId === "string" ? entry.modelId.trim()
+        : typeof entry.id === "string" ? entry.id.trim() : "";
+      if (id) this.availableModelIds.add(id);
+    }
+    if (!this.availableModelIds.size && modelOption) {
+      for (const opt of modelOption.options) this.availableModelIds.add(opt.value);
+    }
+    this.modelConfigOptionId = !directModels.length && modelOption ? modelOption.id : null;
+    this.initialDefaultEffort = findEffortConfigOption(this.configOptions)?.currentValue ?? null;
+    if (this.profile.standingPromptMode === "first-prompt") {
+      this.standingPromptDelivered = this.config.stateDir
+        ? hasDeliveredStandingPrompt(this.config.stateDir, sessionId, this.config.standingPrompt.hash)
+        : !isFreshSession;
+    } else {
+      this.standingPromptDelivered = true;
+    }
     const currentModel = typeof result?.models?.currentModelId === "string" && result.models.currentModelId
       ? result.models.currentModelId
-      : undefined;
-    const desiredModel = this.profile.resolveModelId?.(this.settings);
+      : (modelOption?.currentValue ?? undefined);
+    const desiredModel = this.resolveEffectiveModelId(this.settings);
     if (desiredModel && desiredModel !== currentModel) {
       this.effectiveModelValue = desiredModel;
-      this.request("session/set_model", { sessionId, modelId: desiredModel },
-        { kind: "session/set_model", sessionId, modelId: desiredModel });
+      this.sendModelSelection(sessionId, desiredModel, false);
       return;
     }
     this.applyInitialEffortOrAdopt(sessionId, currentModel);
@@ -851,14 +1020,20 @@ class AcpSession implements RuntimeSession {
         sessionId,
         configId: effortOption.id,
         value: desiredEffort,
-      }, { kind: "session/set_config_option", sessionId, configId: effortOption.id, value: desiredEffort });
+      }, {
+        kind: "session/set_config_option",
+        role: "effort",
+        sessionId,
+        configId: effortOption.id,
+        value: desiredEffort,
+      });
       return;
     }
     this.adopt(sessionId, model, effortOption?.currentValue);
   }
 
   private adopt(sessionId: string, model: string | undefined, effort?: string): void {
-    this.clearHandshakeTimer();
+    this.clearInitializeTimer();
     this.currentSessionId = sessionId;
     this.effectiveModelValue = model ?? null;
     this.effectiveEffortValue = effort ?? null;
@@ -955,6 +1130,7 @@ export const ANTIGRAVITY_ACP_PROFILE: AcpProviderProfile = {
   id: "antigravity",
   label: "Antigravity",
   standingPromptMode: "meta",
+  busyInput: "direct",
   resolveLaunch({ env, commandOverride }) {
     return {
       command: commandOverride ?? env.LARKIN_ANTIGRAVITY_COMMAND ?? "agy",
@@ -984,6 +1160,7 @@ export const CURSOR_ACP_PROFILE: AcpProviderProfile = {
   id: "cursor",
   label: "Cursor",
   standingPromptMode: "workspace",
+  busyInput: "direct",
   resolveLaunch({ model, env, commandOverride }) {
     const pinned = configuredModel(model);
     return {
@@ -1008,11 +1185,13 @@ export const GENERIC_ACP_PROFILE: AcpProviderProfile = {
   id: "acp",
   label: "ACP",
   standingPromptMode: "first-prompt",
+  busyInput: "gated",
+  liveModelUpdates: true,
   async resolveLaunch({ agentId, env, commandOverride, argsOverride, loadBinding }) {
     if (commandOverride) {
       return {
         command: assertValidAcpCommand(commandOverride),
-        args: assertValidAcpArgs(argsOverride),
+        args: argsOverride !== undefined ? assertValidAcpArgs(argsOverride) : parseAcpArgsEnv(env.LARKIN_ACP_ARGS),
       };
     }
     if (loadBinding) {
@@ -1027,12 +1206,11 @@ export const GENERIC_ACP_PROFILE: AcpProviderProfile = {
     if (env.LARKIN_ACP_COMMAND?.trim()) {
       return {
         command: assertValidAcpCommand(env.LARKIN_ACP_COMMAND),
-        args: assertValidAcpArgs(argsOverride),
+        args: argsOverride !== undefined ? assertValidAcpArgs(argsOverride) : parseAcpArgsEnv(env.LARKIN_ACP_ARGS),
       };
     }
-    throw new Error(`未配置 ACP Agent 命令：请先运行 \`larkin config acp set <command> [args...] --agent ${agentId || "<App ID>"}\``);
+    throw new Error(`未配置 ACP Agent 命令：请先运行 \`larkin config acp set <command> [args...] --agent ${agentId || "<App ID>"}\`（或设置 LARKIN_ACP_COMMAND）`);
   },
-  resolveModelId: (settings) => configuredModel(settings.model),
 };
 
 export const ACP_PROFILES: Record<AcpRuntimeId, AcpProviderProfile> = {
@@ -1186,7 +1364,7 @@ export class AcpRuntimeModule {
     const deps: AcpRuntimeDependencies = { ...this.defaults, ...overrides };
     const spawn = deps.spawn ?? defaultSpawn;
     const productionSpawn = !deps.spawn;
-    const handshakeTimeoutMs = deps.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    const initializeTimeoutMs = deps.handshakeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS;
     const discoveryTimeoutMs = deps.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS;
     const killGraceMs = deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     let resolvedExecutable: string | null = null;
@@ -1211,7 +1389,7 @@ export class AcpRuntimeModule {
 
     const adapter: RuntimeAdapter = {
       id: profile.id,
-      capabilities: ACP_CAPABILITIES,
+      capabilities: { ...ACP_CAPABILITIES, busyInput: profile.busyInput ?? ACP_CAPABILITIES.busyInput },
       async probe(input): Promise<RuntimeReadiness> {
         const env = { ...globalThis.process.env, ...deps.env, ...input.env };
         let launch: AcpLaunchSpec;
@@ -1295,7 +1473,7 @@ export class AcpRuntimeModule {
           stdio: ["pipe", "pipe", "pipe"],
           shell: false,
         });
-        return new AcpSession(child, input, profile, { handshakeTimeoutMs, killGraceMs });
+        return new AcpSession(child, input, profile, { initializeTimeoutMs, killGraceMs });
       },
     };
     return adapter;

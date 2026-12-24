@@ -198,7 +198,7 @@ function agentConfigRequest(
     assertOnlyFlags(["--agent", "--chat"], ["--json"]);
     if (options.positionals.length) throw new Error("config show 只接受 --agent、--chat 与 --json；运行 larkin config --help");
     const chatId = options.values.get("--chat");
-    return larkinConfig.safeConfigView(config, targetId, chatId, larkinConfig.configApplyState(env, config));
+    return larkinConfig.safeConfigView(config, targetId, chatId, larkinConfig.configApplyState(env, config), { redactAcpArgs: true });
   }
   let mutation: larkinConfig.ConfigMutation;
   if (operation === "runtime") {

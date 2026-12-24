@@ -7,7 +7,7 @@ import { requestAgentUpsert } from "../app/local-control.js";
 import { discoverClaudeModelCatalog, type DiscoverClaudeCatalogOptions } from "../runtime/claude-model-catalog.js";
 import { discoverCursorModelCatalog } from "../runtime/cursor-model-catalog.js";
 import { discoverAntigravityModelCatalog } from "../runtime/antigravity-model-catalog.js";
-import { assertValidAcpArgs, assertValidAcpCommand, discoverAcpModelCatalog } from "../runtime/acp-runtime.js";
+import { assertValidAcpArgs, assertValidAcpCommand, discoverAcpModelCatalog, parseAcpArgsEnv } from "../runtime/acp-runtime.js";
 import { discoverCodexModelCatalog, type DiscoverCodexCatalogOptions } from "../runtime/codex-model-catalog.js";
 import { discoverPiModelCatalog, type DiscoverPiCatalogOptions } from "../runtime/pi-model-catalog.js";
 import { managedOfficialLarkCli } from "../app/agent-lark-cli-workspace.js";
@@ -370,7 +370,7 @@ export function createAcpModelDirectoryResolver(options: {
   return {
     async resolve(input) {
       const command = input.command?.trim() || input.env.LARKIN_ACP_COMMAND?.trim() || "";
-      const args = input.args ?? [];
+      const args = input.args ?? parseAcpArgsEnv(input.env.LARKIN_ACP_ARGS);
       if (!command) return [{ id: "default", label: "default" }];
       const key = [input.agentId, input.cwd, command, ...args].join("\u0000");
       pruneCache(cache, (entry) => now() >= entry.expiresAt, 64);

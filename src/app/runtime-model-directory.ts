@@ -8,7 +8,7 @@ import { discoverPiModelCatalog } from "../runtime/pi-model-catalog.js";
 import { discoverCodexModelCatalog } from "../runtime/codex-model-catalog.js";
 import { discoverCursorModelCatalog } from "../runtime/cursor-model-catalog.js";
 import { discoverAntigravityModelCatalog } from "../runtime/antigravity-model-catalog.js";
-import { discoverAcpModelCatalog } from "../runtime/acp-runtime.js";
+import { discoverAcpModelCatalog, parseAcpArgsEnv } from "../runtime/acp-runtime.js";
 import { loadConfig } from "../platform/config.js";
 
 type Env = Record<string, string | undefined>;
@@ -88,7 +88,7 @@ export async function discoverRuntimeModelDirectory(input: RuntimeModelDirectory
     const env = input.env ?? process.env;
     const configured = input.agentId ? loadConfig(env).config.agents[input.agentId]?.acp : undefined;
     const command = configured?.command || env.LARKIN_ACP_COMMAND?.trim() || "";
-    const args = configured?.args ?? [];
+    const args = configured?.args ?? parseAcpArgsEnv(env.LARKIN_ACP_ARGS);
     if (!command) return [{ id: "default", label: "default" }];
     const catalog = await discoverAcpModelCatalog({ cwd: input.cwd, command, args, env });
     return [

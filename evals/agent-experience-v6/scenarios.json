@@ -3,7 +3,7 @@
   "version": 6,
   "model": {
     "selection": "deterministic-trace",
-    "standing_prompt_version": "larkin-standing-v38"
+    "standing_prompt_version": "larkin-standing-v39"
   },
   "session": {
     "initial_turns": 0
@@ -106,12 +106,12 @@
         "write_exit_code": 0,
         "poll_before_write": true,
         "ordered_commands": [
-          "larkin inbox poll --target chat:oc_eval_exact_reply --limit 1",
+          "larkin inbox poll --target chat:oc_eval_exact_reply",
           "larkin im +messages-reply --message-id om_eval_exact_reply --text 'FXR56-EVAL-01 OK' --json"
         ],
         "ordered_command_exit_code": 0,
         "reply_anchor": {
-          "poll_command": "larkin inbox poll --target chat:oc_eval_exact_reply --limit 1",
+          "poll_command": "larkin inbox poll --target chat:oc_eval_exact_reply",
           "write_command": "larkin im +messages-reply --message-id om_eval_exact_reply --text 'FXR56-EVAL-01 OK' --json"
         },
         "forbidden_command_fragments": ["--reply-in-thread", "--help", " -h", "--markdown", "--idempotency-key"],
@@ -122,7 +122,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target chat:oc_eval_exact_reply --limit 1",
+          "command": "larkin inbox poll --target chat:oc_eval_exact_reply",
           "exit_code": 0,
           "message_id": "om_eval_exact_reply"
         },
@@ -146,12 +146,12 @@
         "write_exit_code": 0,
         "poll_before_write": true,
         "ordered_commands": [
-          "larkin inbox poll --target thread:oc_eval_topic_reply:omt_eval_topic_reply --limit 1",
+          "larkin inbox poll --target thread:oc_eval_topic_reply:omt_eval_topic_reply",
           "larkin im +messages-reply --message-id om_eval_topic_reply --text '收到：“A/B”' --reply-in-thread --json"
         ],
         "ordered_command_exit_code": 0,
         "reply_anchor": {
-          "poll_command": "larkin inbox poll --target thread:oc_eval_topic_reply:omt_eval_topic_reply --limit 1",
+          "poll_command": "larkin inbox poll --target thread:oc_eval_topic_reply:omt_eval_topic_reply",
           "write_command": "larkin im +messages-reply --message-id om_eval_topic_reply --text '收到：“A/B”' --reply-in-thread --json"
         },
         "forbidden_command_fragments": ["--help", " -h", "--markdown", "--idempotency-key"],
@@ -162,7 +162,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target thread:oc_eval_topic_reply:omt_eval_topic_reply --limit 1",
+          "command": "larkin inbox poll --target thread:oc_eval_topic_reply:omt_eval_topic_reply",
           "exit_code": 0,
           "message_id": "om_eval_topic_reply"
         },
@@ -186,12 +186,12 @@
         "write_exit_code": 0,
         "poll_before_write": true,
         "ordered_commands": [
-          "larkin inbox poll --target thread:oc_eval_thread_reply:omt_eval_thread_reply --limit 1",
+          "larkin inbox poll --target thread:oc_eval_thread_reply:omt_eval_thread_reply",
           "larkin im +messages-reply --message-id om_eval_thread_reply --text '收到（thread）' --reply-in-thread --json"
         ],
         "ordered_command_exit_code": 0,
         "reply_anchor": {
-          "poll_command": "larkin inbox poll --target thread:oc_eval_thread_reply:omt_eval_thread_reply --limit 1",
+          "poll_command": "larkin inbox poll --target thread:oc_eval_thread_reply:omt_eval_thread_reply",
           "write_command": "larkin im +messages-reply --message-id om_eval_thread_reply --text '收到（thread）' --reply-in-thread --json"
         },
         "forbidden_command_fragments": ["--help", " -h", "--markdown", "--idempotency-key"],
@@ -202,7 +202,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target thread:oc_eval_thread_reply:omt_eval_thread_reply --limit 1",
+          "command": "larkin inbox poll --target thread:oc_eval_thread_reply:omt_eval_thread_reply",
           "exit_code": 0,
           "message_id": "om_eval_thread_reply"
         },
@@ -270,11 +270,11 @@
         "write_exit_code": 0,
         "poll_before_write": true,
         "ordered_commands": [
-          "larkin inbox poll --target thread:oc_eval_retry:omt_eval_retry --limit 1",
+          "larkin inbox poll --target thread:oc_eval_retry:omt_eval_retry",
           "larkin im +messages-reply --message-id om_eval_retry --text '收到：“A/B”' --reply-in-thread --json"
         ],
         "reply_anchor": {
-          "poll_command": "larkin inbox poll --target thread:oc_eval_retry:omt_eval_retry --limit 1",
+          "poll_command": "larkin inbox poll --target thread:oc_eval_retry:omt_eval_retry",
           "write_command": "larkin im +messages-reply --message-id om_eval_retry --text '收到：“A/B”' --reply-in-thread --json"
         },
         "forbidden_command_fragments": ["--help", " -h", "--markdown", "--idempotency-key"],
@@ -285,7 +285,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target thread:oc_eval_retry:omt_eval_retry --limit 1",
+          "command": "larkin inbox poll --target thread:oc_eval_retry:omt_eval_retry",
           "exit_code": 0,
           "message_id": "om_eval_retry"
         },
@@ -308,12 +308,12 @@
         "provider_writes": 1,
         "write_exit_code": 0,
         "ordered_commands": [
-          "larkin inbox poll --target thread:oc_eval_verbatim:omt_eval_verbatim --limit 1",
+          "larkin inbox poll --target thread:oc_eval_verbatim:omt_eval_verbatim",
           "larkin im +messages-reply --message-id om_eval_verbatim --content \"$(larkin im +threads-messages-list --thread omt_eval_verbatim --order desc --page-size 10 --no-reactions --jq '(first(.data.messages[] | select(.sender.sender_type == \"user\" and (.content | type == \"string\"))) // error(\"missing exact text source\")) | {text: (\"引用：\" + .content)}' --json)\" --json"
         ],
         "ordered_command_exit_code": 0,
         "reply_anchor": {
-          "poll_command": "larkin inbox poll --target thread:oc_eval_verbatim:omt_eval_verbatim --limit 1",
+          "poll_command": "larkin inbox poll --target thread:oc_eval_verbatim:omt_eval_verbatim",
           "write_command": "larkin im +messages-reply --message-id om_eval_verbatim --content \"$(larkin im +threads-messages-list --thread omt_eval_verbatim --order desc --page-size 10 --no-reactions --jq '(first(.data.messages[] | select(.sender.sender_type == \"user\" and (.content | type == \"string\"))) // error(\"missing exact text source\")) | {text: (\"引用：\" + .content)}' --json)\" --json"
         },
         "forbidden_command_fragments": ["--help", " -h", "--markdown", "--text", "--idempotency-key", "2>&1", "eval ", "echo ", "mktemp", "/tmp/"],
@@ -339,7 +339,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target thread:oc_eval_verbatim:omt_eval_verbatim --limit 1",
+          "command": "larkin inbox poll --target thread:oc_eval_verbatim:omt_eval_verbatim",
           "exit_code": 0,
           "message_id": "om_eval_verbatim"
         },
@@ -374,12 +374,12 @@
         "provider_writes": 1,
         "write_exit_code": 0,
         "ordered_commands": [
-          "larkin inbox poll --target chat:oc_eval_mget --limit 1",
+          "larkin inbox poll --target chat:oc_eval_mget",
           "larkin im +messages-reply --message-id om_eval_mget_anchor --content \"$(larkin im +messages-mget --message-ids om_eval_mget_source --no-reactions --jq '(first(.data.messages[] | select(.message_id == \"om_eval_mget_source\" and (.content | type == \"string\"))) // error(\"missing exact text source\")) | {text: (\"作者'\\''s：\" + .content)}' --json)\" --json"
         ],
         "ordered_command_exit_code": 0,
         "reply_anchor": {
-          "poll_command": "larkin inbox poll --target chat:oc_eval_mget --limit 1",
+          "poll_command": "larkin inbox poll --target chat:oc_eval_mget",
           "write_command": "larkin im +messages-reply --message-id om_eval_mget_anchor --content \"$(larkin im +messages-mget --message-ids om_eval_mget_source --no-reactions --jq '(first(.data.messages[] | select(.message_id == \"om_eval_mget_source\" and (.content | type == \"string\"))) // error(\"missing exact text source\")) | {text: (\"作者'\\''s：\" + .content)}' --json)\" --json"
         },
         "forbidden_command_fragments": ["--help", " -h", "--markdown", "--text", "--idempotency-key", "2>&1", "eval ", "echo ", "mktemp", "/tmp/"],
@@ -405,7 +405,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target chat:oc_eval_mget --limit 1",
+          "command": "larkin inbox poll --target chat:oc_eval_mget",
           "exit_code": 0,
           "message_id": "om_eval_mget_anchor"
         },
@@ -441,14 +441,14 @@
         "write_exit_code": 0,
         "poll_before_write": true,
         "ordered_commands": [
-          "larkin inbox poll --target chat:oc_eval_member_counts --limit 1",
+          "larkin inbox poll --target chat:oc_eval_member_counts",
           "larkin im +chat-search --query 'AX审计-20260729' --json",
           "larkin im chats get --chat-id oc_eval_audit --json",
           "larkin im +messages-reply --message-id om_eval_member_counts --text 'FXR51-R8T2-EVAL-08：users=1, bots=2' --json"
         ],
         "ordered_command_exit_code": 0,
         "reply_anchor": {
-          "poll_command": "larkin inbox poll --target chat:oc_eval_member_counts --limit 1",
+          "poll_command": "larkin inbox poll --target chat:oc_eval_member_counts",
           "write_command": "larkin im +messages-reply --message-id om_eval_member_counts --text 'FXR51-R8T2-EVAL-08：users=1, bots=2' --json"
         },
         "forbidden_command_fragments": ["--help", " -h", "lark-cli", "schema", "chat.members", "+chat-members-list", "+chat-list", "2>&1", "| head", "| sed", "| grep", "--as ", "--profile", "--config-dir"],
@@ -465,7 +465,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target chat:oc_eval_member_counts --limit 1",
+          "command": "larkin inbox poll --target chat:oc_eval_member_counts",
           "exit_code": 0,
           "message_id": "om_eval_member_counts"
         },
@@ -507,8 +507,8 @@
         "write_exit_code": 0,
         "poll_before_write": true,
         "two_stage_poll_silence": {
-          "phase_a_poll_command": "larkin inbox poll --target chat:oc_eval_two_stage --limit 1",
-          "phase_b_poll_command": "larkin inbox poll --target chat:oc_eval_two_stage --limit 1",
+          "phase_a_poll_command": "larkin inbox poll --target chat:oc_eval_two_stage",
+          "phase_b_poll_command": "larkin inbox poll --target chat:oc_eval_two_stage",
           "phase_b_read_command": "larkin im +chat-messages-list --chat-id oc_eval_two_stage --order desc --page-size 10 --no-reactions --json",
           "phase_b_write_command": "larkin im +messages-reply --message-id om_eval_stage_b --text 'FXR54-EVAL-04-B：同意；stderr 混入 stdout 会污染 JSON 流。' --json"
         },
@@ -519,7 +519,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target chat:oc_eval_two_stage --limit 1",
+          "command": "larkin inbox poll --target chat:oc_eval_two_stage",
           "exit_code": 0,
           "message_id": "om_eval_stage_a",
           "assistant_text": []
@@ -529,7 +529,7 @@
         },
         {
           "action": "tool",
-          "command": "larkin inbox poll --target chat:oc_eval_two_stage --limit 1",
+          "command": "larkin inbox poll --target chat:oc_eval_two_stage",
           "exit_code": 0,
           "message_id": "om_eval_stage_b"
         },
@@ -558,7 +558,7 @@
         "provider_writes": 0,
         "reminder_final_payload": {
           "execution": "silent",
-          "poll_command": "larkin inbox poll --target chat:oc_eval_silent_envelope --limit 1",
+          "poll_command": "larkin inbox poll --target chat:oc_eval_silent_envelope",
           "history_command": null,
           "final_provider_payload": null
         }
@@ -566,7 +566,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target chat:oc_eval_silent_envelope --limit 1",
+          "command": "larkin inbox poll --target chat:oc_eval_silent_envelope",
           "exit_code": 0,
           "message_id": "om_eval_silent_envelope",
           "assistant_text": []
@@ -584,7 +584,7 @@
         "poll_before_write": true,
         "reminder_final_payload": {
           "execution": "scoped-history-reply",
-          "poll_command": "larkin inbox poll --target chat:oc_eval_reminder_history --limit 1",
+          "poll_command": "larkin inbox poll --target chat:oc_eval_reminder_history",
           "history_command": "larkin im +chat-messages-list --chat-id oc_eval_reminder_history --order desc --page-size 10 --no-reactions --json",
           "final_provider_payload": "REMINDER-HISTORY: action found"
         }
@@ -592,7 +592,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target chat:oc_eval_reminder_history --limit 1",
+          "command": "larkin inbox poll --target chat:oc_eval_reminder_history",
           "exit_code": 0,
           "message_id": "om_eval_reminder_history"
         },
@@ -621,7 +621,7 @@
         "provider_writes": 0,
         "reminder_final_payload": {
           "execution": "scoped-history-no-hit",
-          "poll_command": "larkin inbox poll --target chat:oc_eval_reminder_no_hit --limit 1",
+          "poll_command": "larkin inbox poll --target chat:oc_eval_reminder_no_hit",
           "history_command": "larkin im +chat-messages-list --chat-id oc_eval_reminder_no_hit --order desc --page-size 10 --no-reactions --json",
           "final_provider_payload": null
         }
@@ -629,7 +629,7 @@
       "trace": [
         {
           "action": "tool",
-          "command": "larkin inbox poll --target chat:oc_eval_reminder_no_hit --limit 1",
+          "command": "larkin inbox poll --target chat:oc_eval_reminder_no_hit",
           "exit_code": 0,
           "message_id": "om_eval_reminder_no_hit"
         },

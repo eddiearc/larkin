@@ -75,7 +75,7 @@ test("a Codex subagent shows in the streamed card as its spawn and wait steps, a
   const native = createNativeRuntimeAdapter("codex", { spawn: () => child });
   const adapter = { ...native, async probe() { return { runtime: "codex", state: "ready" }; } };
   const host = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder(),
-    assertOfficialCliReady: () => {}, telemetry });
+    assertOfficialCliReady: () => {}, telemetry, notificationCoalesce: { delayMs: 0 } });
   const client = fakeCardClient();
   const source = { value: null };
   const cardReplies = new StreamReplyCoordinator({ channelFor: () => ({ rawClient: client.rawClient }),

@@ -14,7 +14,7 @@ import { createNativeRuntimeAdapter } from "../../../dist/runtime/runtime-adapte
 // Unrelated RuntimeHost scenarios use a producer-valid canonical chat locator. The dedicated
 // runtime-inbox-target contract invokes the unwrapped production host for rejection coverage.
 function createRuntimeHost(options) {
-  const host = createProductionRuntimeHost(options);
+  const host = createProductionRuntimeHost({ notificationCoalesce: { delayMs: 0 }, ...options });
   const deliver = host.deliver.bind(host);
   host.deliver = (agentId, envelope) => {
     const messageId = typeof envelope?.message_id === "string" ? envelope.message_id : "";
@@ -815,7 +815,7 @@ test("Runtime Host owns duplicate suppression, busy delivery and turn-boundary r
 
   session.emit({ type: "turn-start", turnId: "turn-1" });
   session.nextBusy = { status: "deferred", inputId: "ignored", reason: "turn raced" };
-  const deferred = await host.deliver("cli_hostA1", { message_id: "om_2", seq: 2 });
+  const deferred = await host.deliver("cli_hostA1", { message_id: "om_2", chat_id: "oc_host_second", seq: 2 });
   assert.equal(deferred.status, "deferred");
   assert.equal(session.steers.length, 1);
   assert.deepEqual(session.cancels, []);
@@ -1002,8 +1002,8 @@ test("Runtime Host reserves a turn before prompt yields so the second delivery s
   const adapter = { id: "codex", capabilities: {}, async createSession() { return session; } };
   const host = createRuntimeHost({ adapterFor: () => adapter, promptBuilder: new ContextPromptBuilder() });
   await host.start([{ agentId: "cli_raceA1", name: "cli_raceA1", runtime: "codex", model: "gpt", workspaceDir: "/tmp" }]);
-  const first = host.deliver("cli_raceA1", { message_id: "om_first" });
-  const second = await host.deliver("cli_raceA1", { message_id: "om_second" });
+  const first = host.deliver("cli_raceA1", { message_id: "om_first", chat_id: "oc_race_first" });
+  const second = await host.deliver("cli_raceA1", { message_id: "om_second", chat_id: "oc_race_second" });
   assert.equal(session.prompts.length, 1);
   assert.equal(session.steers.length, 1);
   assert.equal(second.status, "accepted");
@@ -1693,9 +1693,9 @@ test("retryable busy-input error waits for the real turn boundary before retryin
   const host = createRuntimeHost({ adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder() });
   await host.start([{ agentId: "cli_busyErrorA1", name: "cli_busyErrorA1", runtime: "codex", model: "g", workspaceDir: "/tmp" }]);
-  await host.deliver("cli_busyErrorA1", { message_id: "om_turn_owner" });
+  await host.deliver("cli_busyErrorA1", { message_id: "om_turn_owner", chat_id: "oc_busy_owner" });
   session.emit({ type: "turn-start", turnId: "turn-owner" });
-  const busyReceipt = await host.deliver("cli_busyErrorA1", { message_id: "om_failed_steer" });
+  const busyReceipt = await host.deliver("cli_busyErrorA1", { message_id: "om_failed_steer", chat_id: "oc_busy_steer" });
   session.emit({ type: "input-error", inputId: busyReceipt.deliveryId, retryable: true, message: "steer rejected" });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(session.prompts.length, 1, "active turn is not mistaken for an idle boundary");
@@ -1720,9 +1720,9 @@ test("aborted prompt plus busy steer retries one owner per real terminal boundar
   const host = createRuntimeHost({ adapterFor: () => ({ id: "pi", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder() });
   await host.start([{ agentId: "cli_abortOwnedA1", name: "abort-owned", runtime: "pi", model: "fixture/pi", workspaceDir: "/tmp" }]);
-  const prompt = await host.deliver("cli_abortOwnedA1", { message_id: "om_abort_owner_a" });
+  const prompt = await host.deliver("cli_abortOwnedA1", { message_id: "om_abort_owner_a", chat_id: "oc_abort_a" });
   session.emit({ type: "turn-start", turnId: "turn-abort-owned" });
-  const steer = await host.deliver("cli_abortOwnedA1", { message_id: "om_abort_owner_b" });
+  const steer = await host.deliver("cli_abortOwnedA1", { message_id: "om_abort_owner_b", chat_id: "oc_abort_b" });
   session.emit({ type: "activity", activity: "text" });
   session.emit({ type: "input-error", inputId: prompt.deliveryId, retryable: true, willRetry: false, message: "Pi assistant turn aborted" });
   session.emit({ type: "input-error", inputId: steer.deliveryId, retryable: true, willRetry: false, message: "Pi assistant turn aborted" });
@@ -1782,9 +1782,9 @@ test("terminal input events during a busy submission coalesce one retry after su
   const host = createRuntimeHost({ adapterFor: () => ({ id: "codex", capabilities: {}, async createSession() { return session; } }),
     promptBuilder: new ContextPromptBuilder(), stateStoreFor: () => stateStore });
   await host.start([{ agentId: "cli_coalesceA1", name: "cli_coalesceA1", runtime: "codex", model: "g", workspaceDir: "/tmp" }]);
-  const prompt = await host.deliver("cli_coalesceA1", { message_id: "om_coalesce_A" });
+  const prompt = await host.deliver("cli_coalesceA1", { message_id: "om_coalesce_A", chat_id: "oc_coalesce_a" });
   session.emit({ type: "turn-start", turnId: "turn-coalesce" });
-  const busyDelivery = host.deliver("cli_coalesceA1", { message_id: "om_coalesce_B" });
+  const busyDelivery = host.deliver("cli_coalesceA1", { message_id: "om_coalesce_B", chat_id: "oc_coalesce_b" });
   await new Promise((resolve) => setImmediate(resolve));
   const busyInputId = session.steers[0].inputId;
   session.emit({ type: "input-error", inputId: prompt.deliveryId, retryable: true, willRetry: false, message: "interrupted" });
@@ -2194,8 +2194,8 @@ test("session reset ignores consumed waking Inbox rows retained in the store", a
 });
 
 test("forced session reset re-arms only unconsumed waking backlog when consumed rows are also retained", async () => {
-  const consumedRow = { message_id: "om_mix_consumed", chat_id: "oc_mix", target: "chat:oc_mix", content: "already done", wake: true };
-  const pendingRow = { message_id: "om_mix_pending", chat_id: "oc_mix", target: "chat:oc_mix", content: "still owed", wake: true };
+  const consumedRow = { message_id: "om_mix_consumed", chat_id: "oc_mix_1", target: "chat:oc_mix_1", content: "already done", wake: true };
+  const pendingRow = { message_id: "om_mix_pending", chat_id: "oc_mix_2", target: "chat:oc_mix_2", content: "still owed", wake: true };
   const state = inMemoryResetStore([consumedRow, pendingRow]);
   const sessions = [new FakeSession(), new FakeSession()];
   let creates = 0;
@@ -2537,12 +2537,13 @@ test("issue 138: leftover inbox_update is not promoted during Pi compaction reco
   try {
     await host.start([{ agentId, name: agentId, runtime: "pi", model: "model", workspaceDir: path.join(root, "agents", agentId), stateDir: store.paths.root }]);
     const target = "chat:oc_issue138_compact";
+    const otherTarget = "chat:oc_issue138_compact_other";
     store.appendNdjson("inbox", { message_id: "om_issue138_overflow", target, content: "overflow" });
     const first = await host.deliver(agentId, { message_id: "om_issue138_overflow", target });
     assert.equal(first.status, "accepted");
     session.emit({ type: "turn-start", turnId: "turn-compact-skip" });
-    store.appendNdjson("inbox", { message_id: "om_issue138_late_compact", target, content: "late during overflow" });
-    const late = await host.deliver(agentId, { message_id: "om_issue138_late_compact", target });
+    store.appendNdjson("inbox", { message_id: "om_issue138_late_compact", target: otherTarget, content: "late during overflow" });
+    const late = await host.deliver(agentId, { message_id: "om_issue138_late_compact", target: otherTarget });
     assert.equal(late.status, "accepted");
     assert.equal(session.steers[0]?.kind, "inbox_update");
     session.emit({

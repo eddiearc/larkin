@@ -1177,21 +1177,30 @@ export class AgentStateStore {
           && (/^om_[A-Za-z0-9_-]+$/.test(messageId)
             || (target.startsWith("document-comment:") && /^doc_comment_[A-Za-z0-9_-]+$/.test(messageId)));
         return isUserDeliveryTarget(target) && validSequence(targetSeq) && validAnchor
-          ? [{ target, message_id: messageId, seq: targetSeq,
-            ...(typeof envelope.kind === "string" && envelope.kind ? { kind: envelope.kind } : {}),
-            ...createdAtOf(envelope.create_time) }]
+          ? [{
+            addressed: envelope.wake === true && envelope.mentions_you !== false,
+            source: {
+              target, message_id: messageId, seq: targetSeq,
+              ...(typeof envelope.kind === "string" && envelope.kind ? { kind: envelope.kind } : {}),
+              ...createdAtOf(envelope.create_time),
+            },
+          }]
           : [];
       });
-      const userTargets = new Set(userSources.map((source) => source.target));
+      const userTargets = new Set(userSources.map((entry) => entry.source.target));
       if (userSources.length && userTargets.size === 1) {
         // Only a user message that addressed the Agent opens a reply card. A message that never woke it
         // (read later, e.g. by an Inbox audit) carries no `wake` field at all, and one that woke it without
         // an @ carries `mentions_you: false`; the audit reminder itself is not a user message and does not count.
-        const addressed = envelopes.some((envelope) => envelope.wake === true && envelope.mentions_you !== false
-          && isUserDeliveryTarget(targetKeyOfInboxEnvelope(envelope)));
-        state.last_source = { ...userSources.at(-1)!, ...(addressed ? {} : { reply_by: "command" as const }) };
+        // In a mixed batch, anchor the card on the latest addressed message so a trailing unaddressed
+        // message cannot hijack the reply anchor.
+        const addressedAnchor = userSources.filter((entry) => entry.addressed).at(-1)?.source;
+        state.last_source = {
+          ...(addressedAnchor ?? userSources.at(-1)!.source),
+          ...(addressedAnchor ? {} : { reply_by: "command" as const }),
+        };
       } else delete state.last_source;
-      const polledIds = userSources.filter((source) => source.message_id.startsWith("om_")).map(({ target, message_id }) => ({ target, message_id }));
+      const polledIds = userSources.filter((entry) => entry.source.message_id.startsWith("om_")).map(({ source }) => ({ target: source.target, message_id: source.message_id }));
       if (polledIds.length) state.turn_polled = [...(state.turn_polled ?? []), ...polledIds];
       this.replaceInboxUnlocked(remaining);
       this.writeJson("inboxState", state);
